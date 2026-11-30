@@ -291,19 +291,33 @@ def decode(path):
     return insts
 
 
+DECODE_CHUNK = 16384   # bytes per llvm-mc call: a dumped code window is up to 64 KiB and every word llvm-mc rejects
+                       # restarts it after that word, so whole-window calls made large programs take 10+ minutes
+
+
 def decode_from(raw, off):
     insts = []
     while off < len(raw):
-        lines, skipped = llvm_mc(raw[off:])
+        end = min(len(raw), off + DECODE_CHUNK)
+        cut = end < len(raw)
+        # an instruction reaching into the last 16 bytes of a cut chunk may be cut itself (llvm-mc then rejects its
+        # first word or decodes a shorter instruction from the partial bytes): it is decoded again in the next chunk
+        guard = end - 16 if cut else end
+        lines, skipped = llvm_mc(raw[off:end])
         stop = off + skipped[0] if skipped else None
         pos = off
         for t, size in lines:
             if stop is not None and pos >= stop:
                 break
+            if cut and pos + size > guard:
+                break
             insts.append(Inst(pos, t, size, raw))
             pos += size
             if t.startswith('s_endpgm'):
                 return insts
+        if cut and (stop is None or stop >= guard):
+            off = pos
+            continue
         if stop is None or pos != stop:
             break
         t, size = fallback(raw, pos)
