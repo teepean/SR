@@ -408,8 +408,14 @@ float sin_rev(float x) {
 }
 float cos_rev(float x) { return sin_rev(x + 0.25); }
 #else
-float sin_rev(float x) { return sin(x * 6.28318530717958647692); }
-float cos_rev(float x) { return cos(x * 6.28318530717958647692); }
+// v_sin_f32 / v_cos_f32 as Kyty emits them (spirvEmitterAlu.cpp EmitFPSin / EmitFPCos, EmitTrigCycleF32): GLSL sin /
+// cos of fract(x) * 2pi (float 0x40c90fdb); sin keeps x when it is +-0. Without the fract a large argument (hashes like
+// fract(sin(dot(p, k)) * 43758.5)) gives another value, and every placement that depends on it differs.
+float sin_rev(float x) {
+    float r = (floatBitsToUint(x) & 0x7fffffffu) == 0u ? x : fract(x);
+    return sin(r * uintBitsToFloat(0x40c90fdbu));
+}
+float cos_rev(float x) { return cos(fract(x) * uintBitsToFloat(0x40c90fdbu)); }
 #endif
 float fract_f32(float x) { return isinf(x) ? 0.0 : min(x - floor(x), uintBitsToFloat(0x3f7fffffu)); }
 uint cvt_u32_f32(float x) { return isnan(x) ? 0u : (x >= 4294967296.0 ? 0xffffffffu : (x <= 0.0 ? 0u : uint(x))); }
