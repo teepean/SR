@@ -14,6 +14,16 @@
 #ifndef SHARED_STORAGE
 #define SHARED_STORAGE 0
 #endif
+#ifndef CLOTH_MAX_VERTS
+#if SHARED_STORAGE
+#define CLOTH_MAX_VERTS MAXV
+#else
+#define CLOTH_MAX_VERTS 65536
+#endif
+#endif
+#ifndef CLOTH_WORK_LIMIT
+#define CLOTH_WORK_LIMIT 1048576u          // constraint evaluations per thread per dispatch (legit data: hundreds)
+#endif
 #ifndef BEND_LIMIT
 #define BEND_LIMIT 0xffffffffu      // the 64- and 512-thread programs process only the first 64 / 512 bending constraints of a group
 #endif
@@ -1304,6 +1314,27 @@ void main() {
     vbP68 = vb_P(0x68u); vbP78 = vb_P(0x78u); vbP88 = vb_P(0x88u); vbP98 = vb_P(0x98u); vbPA8 = vb_P(0xa8u);
     vbPB8 = vb_P(0xb8u); vbPC8 = vb_P(0xc8u); vbPD8 = vb_P(0xd8u); vbPE8 = vb_P(0xe8u); vbPF8 = vb_P(0xf8u);
     vbP108 = vb_P(0x108u);
+    {   // sr64-9f 2026-12-02 (GPU hang hunt: Xid 109 and 2.2-s dispatches of this program on long walks): the solver's
+        // loops run as often as this instance's header says (substeps, iterations, constraint groups and counts). A
+        // header read from memory the emulator had not handed over in time (0xff bytes, counts in the billions) kept the
+        // GPU busy for seconds or for good. An instance whose header is out of range, or whose solver work would exceed
+        // CLOTH_WORK_LIMIT constraint evaluations per thread, is left alone this dispatch. Uniform: every value comes
+        // from sT / sP or from the same buffer words, so all threads return together (no barrier is split).
+        bool sane = nverts > 0 && nverts <= CLOTH_MAX_VERTS && Tb(0xa4u) <= 16u;
+        uint64_t evals = 0ul;
+        if (sane) {
+            uint ngroups = Pu(0x10u), nbend = Pu(0x14u);
+            sane = ngroups <= 4096u && nbend <= 4096u;
+            for (uint g = 0u; sane && g < ngroups; g++) evals += uint64_t(vb_u32(vbPC8, 0u, g * 16u + 8u));
+            for (uint g = 0u; sane && g < nbend; g++) evals += uint64_t(min(vb_u32(vbPE8, 0u, g * 12u + 4u), BEND_LIMIT));
+            uint iters_max = max(Tb(0xdau), Tb(0xd9u));
+            evals = 2ul * evals * uint64_t(max(Tb(0xd8u), 1u)) * uint64_t(max(iters_max, 1u)) / uint64_t(NT);
+            sane = sane && evals <= uint64_t(CLOTH_WORK_LIMIT);
+        }
+        if (!sane) {
+            return;
+        }
+    }
     uint64_t G = packUint2x32(uvec2(sT[0], sT[1]));
     vbG0 = vb_make(gld32(G), gld32(G + 4ul), gld32(G + 8ul), gld32(G + 12ul));
 #if SHARED_STORAGE
