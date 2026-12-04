@@ -822,6 +822,41 @@ __asm__(
 // is set (SRH_SPIN_PAUSE=1): less pressure on the other hardware thread of the core and less power while waiting.
 uint8_t srh_spin_pause;
 
+// srh_actor_lod: multiplier of the actor (people/animal) view distance only (view+0x690 in the LOD setup function at
+// 0x1A27890: general detail distance x tunable 4 -> +0x688, x tunable 0x125 -> +0x690 actors, lights +0x694). The game's
+// detail scale (scalability row 0, +4) scales all three; with a low detail scale, NPCs near the cut-off are culled
+// (no main-view draws, no animation update, only the shadow pass). SRH_ACTOR_LOD=<multiplier>, e.g. 6.6667 = actors
+// back at scale 1.0 while the rest stays at 0.15. Default 1.0 = unchanged.
+float srh_actor_lod = 1.0f;
+
+// srh_spot_max: lamp/spot shadow maps per frame (game: min(env SpotlightShadowMax, 8) at 0x17B813C); SRH_SPOT_SHADOWS=<n>.
+int32_t srh_spot_max = 8;
+// srh_no_grass_shadow: SRH_NO_GRASS_SHADOW=1 skips the grass pass in the shadow-view builder (call 0x11FB200 at 0x17CD0F4).
+uint8_t srh_no_grass_shadow;
+
+// row 0 of the game's scalability table (PS5 va 0x20382E0: on-switch, detail scale, sun shadow view delta, small shadow
+// caster cull, int); the game always runs row 0. Written once at load, before the game reads it.
+static void set_scalability_row0(void)
+{
+    volatile float *scale = (volatile float *)(uintptr_t)(0x20382E4 + AKY);
+    volatile int32_t *views = (volatile int32_t *)(uintptr_t)(0x20382E8 + AKY);
+    volatile float *cull = (volatile float *)(uintptr_t)(0x20382EC + AKY);
+    const char *env;
+
+    if (!(*scale > 0.01f && *scale <= 1.0f && *views >= -3 && *views <= 0 && *cull >= 0.0f && *cull <= 1.0f))
+    {
+        fprintf(stderr, "[srhooks] scalability row 0 not recognized (scale %g, views %d, cull %g): not changed\n", *scale, *views, *cull);
+        return;
+    }
+    env = getenv("SRH_DETAIL_SCALE");
+    if (env != NULL && atof(env) > 0.0 && atof(env) <= 1.0) *scale = (float)atof(env);
+    env = getenv("SRH_SUN_VIEWS");
+    if (env != NULL && atoi(env) >= -3 && atoi(env) <= 0) *views = atoi(env);
+    env = getenv("SRH_CASTER_CULL");
+    if (env != NULL && atof(env) >= 0.0 && atof(env) <= 1.0) *cull = (float)atof(env);
+    fprintf(stderr, "[srhooks] scalability row 0: detail scale %g, sun shadow view delta %d, small caster cull %g\n", *scale, *views, *cull);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // srh_wt_*: SRH_WAIT_TRACE=1 - when the game's two GPU-bound waits start and end, for lining them up with the
 // emulator's traces (CLOCK_MONOTONIC):
@@ -1045,6 +1080,22 @@ __attribute__((constructor)) static void srhooks_init(void)
     if (env != NULL && atoi(env) > 0) cloth_rate = (unsigned int)atoi(env);
     env = getenv("SRH_SPIN_PAUSE");
     srh_spin_pause = (env != NULL && atoi(env) != 0);
+    set_scalability_row0();
+    env = getenv("SRH_SPOT_SHADOWS");
+    if (env != NULL && atoi(env) >= 0 && atoi(env) <= 8)
+    {
+        srh_spot_max = atoi(env);
+        fprintf(stderr, "[srhooks] spot/lamp shadow maps at most %d\n", srh_spot_max);
+    }
+    env = getenv("SRH_NO_GRASS_SHADOW");
+    srh_no_grass_shadow = (env != NULL && atoi(env) != 0);
+    if (srh_no_grass_shadow) fprintf(stderr, "[srhooks] no grass in shadow views\n");
+    env = getenv("SRH_ACTOR_LOD");
+    if (env != NULL && atof(env) > 0.0)
+    {
+        srh_actor_lod = (float)atof(env);
+        fprintf(stderr, "[srhooks] actor view distance x %.4f\n", srh_actor_lod);
+    }
     env = getenv("SRH_QUERY");
     query_enabled = (env != NULL && atoi(env) != 0);
     env = getenv("SRH_QUERY_TRACE");

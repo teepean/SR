@@ -18,3 +18,6 @@ extern srh_wt_enter6
 extern srh_wt_exit6
 extern srh_wt_enter7
 extern srh_wt_exit7
+extern srh_actor_lod
+extern srh_spot_max
+extern srh_no_grass_shadow

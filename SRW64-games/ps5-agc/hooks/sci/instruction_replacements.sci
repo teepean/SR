@@ -85,3 +85,7 @@ loc_11E3FBB,2,call srh_wt_exit5 wrt ..plt|jmp loc_11E3FF5
 loc_1637785,7,call srh_wt_enter6 wrt ..plt|mov rdi, [rbx + 0x3028]
 loc_1637791,7,call srh_wt_exit6 wrt ..plt|call srh_wt_enter7 wrt ..plt|mov r13d, [rbx + 0x160]
 loc_1637840,3,call srh_wt_exit7 wrt ..plt|mfence
+loc_1A279E1,4,vmulss xmm1, xmm1, dword [rsi]|mov r11, [rel srh_actor_lod wrt ..gotpc]|vmulss xmm1, xmm1, dword [r11]
+loc_1A27A6D,8,vmulss xmm1, xmm1, dword [rel loc_253E0C0+46808384]|mov r11, [rel srh_actor_lod wrt ..gotpc]|vmulss xmm1, xmm1, dword [r11]
+loc_17B813C,9,mov r11, [rel srh_spot_max wrt ..gotpc]|mov r15d, dword [r11]|cmp eax, r15d
+loc_17CD0F4,5,mov r11, [rel srh_no_grass_shadow wrt ..gotpc]|cmp byte [r11], 0|jne srh_grass_17CD0F4|call loc_11FB200|srh_grass_17CD0F4: nop
