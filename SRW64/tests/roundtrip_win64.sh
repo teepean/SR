@@ -1,14 +1,15 @@
 #! /bin/sh
 #
-# Recompiles 64-bit Windows executable with SRW64 into new Windows executable (win64).
+# Recompiles 64-bit Windows executable (or DLL) with SRW64 into new Windows executable (or DLL) (win64).
 #
-# usage: roundtrip_win64.sh <executable> <work directory> [console|windows]
+# usage: roundtrip_win64.sh <executable or DLL> <work directory> [console|windows]
 #
 # The work directory may contain SCI files (they are used by SRW64). The file
 # global_aliases.sci is created by this script (entry point and TLS directory),
 # additional aliases can be put into file global_aliases_extra.sci.
 #
-# Result: <work directory>/<name>_srw64.exe
+# Result: <work directory>/<name>_srw64.exe (DLL: <work directory>/<name>_srw64.dll, linked with the
+# export definitions which SRW64 writes to <name>.def)
 #
 # Environment variables:
 #   SRW64 - path to SRW64 executable (default: ../SRW64.exe relative to this script)
@@ -23,18 +24,22 @@ SUPPORT_DIR=$SRW64_DIR/x64-support
 REPAIR=$SRW64_DIR/../SRW64-games/template/repair_short_jumps.py
 
 if [ $# -lt 2 ]; then
-    echo "usage: $0 <executable> <work directory> [console|windows]"
+    echo "usage: $0 <executable or DLL> <work directory> [console|windows]"
     exit 1
 fi
 
 EXE_PATH=$1
 WORK_DIR=$2
 SUBSYSTEM=${3:-console}
-NAME=$(basename "$EXE_PATH" .exe)
-NAME=$(basename "$NAME" .EXE)
+case "$EXE_PATH" in
+    *.dll|*.DLL) EXT=dll ;;
+    *) EXT=exe ;;
+esac
+NAME=$(basename "$EXE_PATH")
+NAME=${NAME%.*}
 
 mkdir -p "$WORK_DIR" || exit 1
-cp "$EXE_PATH" "$WORK_DIR/$NAME.exe" || exit 1
+cp "$EXE_PATH" "$WORK_DIR/$NAME.$EXT" || exit 1
 cd "$WORK_DIR" || exit 1
 
 [ -f misc.inc ] || : > misc.inc
@@ -42,7 +47,7 @@ cd "$WORK_DIR" || exit 1
 
 # find entry point and TLS directory
 : > global_aliases.sci
-"$SRW64" "$NAME.exe" "$NAME.asm" > srw64.out 2> srw64.err || { echo "SRW64 failed:"; tail -5 srw64.err; exit 1; }
+"$SRW64" "$NAME.$EXT" "$NAME.asm" > srw64.out 2> srw64.err || { echo "SRW64 failed:"; tail -5 srw64.err; exit 1; }
 ENTRY=$(sed -n 's/.*Entry point: 0x\([0-9a-fA-F]*\).*/\1/p' srw64.err | tr 'a-f' 'A-F')
 TLS=$(sed -n 's/.*TLS directory at 0x\([0-9a-fA-F]*\).*/\1/p' srw64.err | tr 'a-f' 'A-F')
 [ -n "$ENTRY" ] && echo "loc_$ENTRY,srw_entry" >> global_aliases.sci
@@ -50,7 +55,7 @@ TLS=$(sed -n 's/.*TLS directory at 0x\([0-9a-fA-F]*\).*/\1/p' srw64.err | tr 'a-
 [ -f global_aliases_extra.sci ] && cat global_aliases_extra.sci >> global_aliases.sci
 
 # recompile
-"$SRW64" "$NAME.exe" "$NAME.asm" > srw64.out 2> srw64.err || { echo "SRW64 failed:"; tail -5 srw64.err; exit 1; }
+"$SRW64" "$NAME.$EXT" "$NAME.asm" > srw64.out 2> srw64.err || { echo "SRW64 failed:"; tail -5 srw64.err; exit 1; }
 
 # assemble (short jumps which are out of range are repaired)
 cp "$REPAIR" . || exit 1
@@ -79,6 +84,12 @@ if [ -f "$NAME.res" ]; then
 fi
 
 # link
-"${CROSS}gcc" -nostartfiles -nostdlib -Wl,-e,srw_entry -Wl,--subsystem,$SUBSYSTEM "$NAME.obj" $RES -o "${NAME}_srw64.exe" $LIBS || { echo "linking failed"; exit 1; }
+if [ "$EXT" = dll ]; then
+    DEF=""
+    [ -f "$NAME.def" ] && DEF="$NAME.def"
+    "${CROSS}gcc" -shared -nostartfiles -nostdlib -Wl,-e,srw_entry "$NAME.obj" $RES $DEF -o "${NAME}_srw64.dll" $LIBS || { echo "linking failed"; exit 1; }
+else
+    "${CROSS}gcc" -nostartfiles -nostdlib -Wl,-e,srw_entry -Wl,--subsystem,$SUBSYSTEM "$NAME.obj" $RES -o "${NAME}_srw64.exe" $LIBS || { echo "linking failed"; exit 1; }
+fi
 
-echo "$WORK_DIR/${NAME}_srw64.exe"
+echo "$WORK_DIR/${NAME}_srw64.$EXT"

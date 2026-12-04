@@ -75,3 +75,26 @@ rva_array_sum:
         cmp rcx, 8
         jb .loop
         ret
+
+; int prefixed_jumps(int x) - jumps with prefixes: BND (F2; MSVC __security_check_cookie in CET-compatible
+; builds: bnd jnz / bnd ret) and branch hints (2E not taken, 3E taken)
+        align 16, int3
+global prefixed_jumps
+prefixed_jumps:
+        xor eax, eax
+        cmp ecx, 3
+        bnd jne .not3
+        add eax, 30
+.not3:  test ecx, 1
+        db 0x3e
+        jz .even
+        add eax, 1
+.even:  cmp ecx, 10
+        db 0x2e
+        jae .big
+        add eax, 100
+        bnd ret
+.big:   db 0xf2
+        jmp .done
+.done:  add eax, 1000
+        bnd ret

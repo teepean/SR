@@ -4,6 +4,7 @@
 int rva_switch(int x);
 int rva_byte_switch(unsigned int x);
 int rva_array_sum(void);
+int prefixed_jumps(int x);
 
 static const char *names[] = { "zero", "one", "two", "three" };
 static int (*funcs[3])(int) = { rva_switch, 0, 0 };
@@ -51,6 +52,7 @@ void __stdcall start(void)
     for (i = 0; i <= 16; i++) { out("rva_byte_switch("); out_int(i); out(") = "); out_int(rva_byte_switch(i)); out("\n"); }
     out("rva_array_sum() = "); out_int(rva_array_sum()); out("\n");
     for (i = 0; i <= 7; i++) { out("gcc_switch("); out_int(i); out(") = "); out_int(gcc_switch(i)); out("\n"); }
+    for (i = 0; i <= 12; i++) { out("prefixed_jumps("); out_int(i); out(") = "); out_int(prefixed_jumps(i)); out("\n"); }
     for (i = 0; i < 4; i++) { buffer[i] = names[i][0]; }
     out("buffer = "); out(buffer); out("\n");
     ExitProcess(0);

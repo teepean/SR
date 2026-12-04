@@ -20,7 +20,7 @@ The build must stay warning-free with `-Wall` (gcc) and must keep working with `
     WINDOWS_DIR=/path/to/Windows/System32 tests/run_tests.sh   # also recompiles sort.exe and where.exe made by Microsoft
 
 All tests must print PASS. The tests need NASM, MinGW-w64, Wine, GCC and Python 3 (see [tests/README.md](tests/README.md)).
-To try any 64-bit executable: `tests/roundtrip_win64.sh program.exe /tmp/work [console|windows]`, then run the result with Wine and compare with the original.
+To try any 64-bit executable: `tests/roundtrip_win64.sh program.exe /tmp/work [console|windows]`, then run the result with Wine and compare with the original (a DLL: `tests/roundtrip_win64.sh library.dll /tmp/work`, the result is linked with `-shared` and *library.def*).
 For a statically linked Linux executable: `tests/roundtrip_elf.sh program /tmp/work`, then run the result natively.
 
 ## Workflow: recompiling a new executable

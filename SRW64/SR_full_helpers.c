@@ -88,22 +88,27 @@ void SR_disassemble_add_address(unsigned int Entry, uint64_t address)
 int SR_disassemble_convert_cjump(char *dst, const char *modifier, uint64_t address, extrn_data *extrn)
 {
     char cbuf[64];
-    const char *ostr, *str1;
+    const char *ostr, *str0, *str1;
     intptr_t length1;
 
     ostr = ud_insn_asm(&ud_obj);
 
-    str1 = strchr(ostr, ' ');
+    // the jump target is the last word; the mnemonic is the word before it
+    // (prefixes printed before the mnemonic - bnd, branch hints printed as segment registers - are dropped)
+    str1 = strrchr(ostr, ' ');
     if (str1 == NULL)
     {
         fprintf(stderr, "Error: error converting cjump: %i\n", 2);
         return 1;
     }
 
-    length1 = str1 - ostr;
+    str0 = str1;
+    while (str0 != ostr && str0[-1] != ' ') str0--;
+
+    length1 = str1 - str0;
 
     // copy first part of the string
-    memcpy(dst, ostr, length1);
+    memcpy(dst, str0, length1);
 
     // copy second part of the string
     strcpy(&(dst[length1]), modifier);

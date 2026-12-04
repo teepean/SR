@@ -28,7 +28,7 @@ Tests:
 
 Scripts:
 
-* *roundtrip_win64.sh* -- recompiles any 64-bit Windows executable into new Windows executable: `roundtrip_win64.sh <executable> <work directory> [console|windows]`
+* *roundtrip_win64.sh* -- recompiles any 64-bit Windows executable (or DLL) into new Windows executable (or DLL): `roundtrip_win64.sh <executable or DLL> <work directory> [console|windows]`; a DLL is linked with `-shared` and the export definitions which SRW64 writes (*name.def*), the result is *name_srw64.dll* (load it from a test program and compare with the original DLL)
 * *roundtrip_elf.sh* -- recompiles 64-bit Linux executable (statically or dynamically linked) into new Linux executable: `roundtrip_elf.sh <executable> <work directory>` (`LDFLAGS_EXTRA` -- additional linker arguments, e.g. a library with replacement code: `-L/path -lhooks -rpath \$ORIGIN/dir --allow-shlib-undefined`)
 * *mkstubs_elf.py* -- creates stub libraries for linking of recompiled dynamically linked Linux executable: `mkstubs_elf.py <name>.imports <directory>` (prints linker arguments)
 * *fixup_elf.py* -- post-link fixups of recompiled Linux executable (COPY relocations moved to the original addresses, program headers of the original executable): `fixup_elf.py <recompiled executable> <name>.imports <name>.phdrs`
