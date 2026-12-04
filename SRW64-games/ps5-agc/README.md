@@ -73,6 +73,19 @@ The script builds with `keep_original_code=no` (no original code is mapped execu
 
 Tested with a game's `libc.prx` (about 2,950 exports, 4,968 functions, 293,784 instructions): the game runs with it at the same frame rate as with the converted library. Code addresses in profiles and logs are `loc_<original address + 0x410000>` symbols of the build (`srmap.py` works with the library too).
 
+How the game reaches its own libc (findings from a converted game, apply to other games with a bundled `libc.prx`):
+
+* Symbols are NIDs: `base64(reverse(sha1(name + 518D64A635DED8C1E6B039B1C3E55230)[0:8]))` without padding, `/` written as `-` (`memcpy` = `Q3VBxCXhUHs`). `guestlib/hostfuncs.py` computes them; to name the NIDs of a library, hash a list of candidate names (host `libc.so.6` / `libm.so.6` / `libstdc++.so.6` symbols and the identifiers of the emulator's libc sources) and match.
+* The relinker binds an import of the executable to the bundled module when the module exports that NID (PS5 semantics: the game's own copy wins); those imports and the module's exports get the suffix `#guest` (`Q3VBxCXhUHs#guest`). All other libc imports go to the emulator's native `libc.prx`. In the tested game, 138 imports go to the bundled libc: memory and string functions (`memcpy`, `memset`, `memmove`, `memcmp`, `strlen`, ...), about 35 math functions (`sinf`, `cosf`, `powf`, `expf`, `atan2f`, ...), the heap (`malloc`, `free`, `calloc`, `realloc`, `memalign`), `_Mtx_*` locks, stdio, `qsort`/`bsearch`, C++ runtime helpers. The emulator's native `libc.prx` exports all 138 too (its memory functions call the host's, its math is a port of FreeBSD msun like the PS5's).
+* The bundled libc itself imports from the emulated kernel (`libkernel.prx`): mutexes and threads (`scePthread*`, `pthread_*`), `sceKernelSyncOnAddressWait`/`Wake`, clocks, `nanosleep`, file I/O.
+
+Functions of the bundled library can jump to the host's C library instead (same System V ABI): `guestlib/hostfuncs.py <library> <work dir> <names or groups>` writes `instruction_replacements.sci` (the first instructions of each guest function become `jmp <name> wrt ..plt`) and `extern.inc`; build with the host libraries:
+
+    guestlib/hostfuncs.py <game>/app0/sce_module/libc.prx.guest.prx <work dir> @mem @math
+    LDFLAGS_EXTRA="/usr/lib/libc.so.6 /usr/lib/libm.so.6" guestlib/build.sh <game>/app0/sce_module/libc.prx.guest.prx <work dir>
+
+Groups: `@mem` (`memcpy memset memmove memcmp bcmp memchr`), `@str` (string functions), `@math` (33 float and double functions). Calls from the game and from inside the library both go to the host function; `compare_code.py` then reports differences exactly at the replaced function starts. Keep in mind: the heap must stay the game's own (its memory comes from the emulated kernel and may be used by the GPU; host heap memory isn't mapped for it); host math (glibc) can differ from the PS5's in the last bit and sets the host's `errno`; `memcmp` of glibc returns the byte difference like the PS5's.
+
 ## Native passes
 
 A native pass replaces the RDNA2 work of one engine function. The recompiled game records a marker in place of that work, on the same command buffer and in order with the rest:
