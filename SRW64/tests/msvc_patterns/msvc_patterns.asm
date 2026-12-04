@@ -98,3 +98,46 @@ prefixed_jumps:
         jmp .done
 .done:  add eax, 1000
         bnd ret
+
+; int call_thunk(void) - a leaf function without unwind info placed directly after a function with unwind info
+; which ends with a tail call (no padding between them, like MSVC atexit thunks); its address is only taken by lea
+        align 16, int3
+global call_thunk
+call_thunk:
+        lea rax, [rel leaf_thunk]
+        jmp rax
+
+        align 16, int3
+global with_unwind
+with_unwind:
+        sub rsp, 40
+        mov ecx, 2
+        add rsp, 40
+        jmp rva_switch
+with_unwind_end:
+leaf_thunk:
+        lea rcx, [rel global_array]
+        mov eax, [rcx+20]
+        add eax, 700
+        ret
+
+; int call_via_thunk(int x) - incremental linking: a table of jump thunks without padding between them; the address
+; of the second thunk is only taken by lea
+        align 16, int3
+global call_via_thunk
+call_via_thunk:
+        lea rax, [rel second_thunk]
+        jmp rax
+
+        align 16, int3
+thunk_table:
+        jmp near rva_switch
+second_thunk:
+        jmp near prefixed_jumps
+
+section .pdata rdata align=4
+        dd with_unwind wrt ..imagebase, with_unwind_end wrt ..imagebase, with_unwind_info wrt ..imagebase
+
+section .xdata rdata align=4
+; version 1, prolog size 4, 1 unwind code: at offset 4 UWOP_ALLOC_SMALL 40 bytes
+with_unwind_info: db 1, 4, 1, 0, 4, 0x42, 0, 0

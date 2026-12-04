@@ -492,15 +492,15 @@ static void SR_mem_operand_text_new(char *buf, const struct ud_operand *op, cons
     sprintf(ptr, "]");
 }
 
-// does the address look like start of function ? (valid instruction, aligned or after padding)
-static int SR_looks_like_function_start(unsigned int sec, uint_fast32_t ofs)
+// does the address look like start of function ? (valid instruction, aligned or after padding or directly after another function)
+static int SR_looks_like_function_start(unsigned int sec, uint_fast32_t ofs, int after_function)
 {
     ud_t ud_tmp;
     uint8_t prev;
 
     if (ofs >= section[sec].size_in_file) return 0;
 
-    if ((ofs & 15) != 0 && ofs != 0)
+    if ((ofs & 15) != 0 && ofs != 0 && !after_function)
     {
         prev = section[sec].adr[ofs - 1];
         if (prev != 0xcc && prev != 0x90 && prev != 0xc3) return 0;
@@ -518,11 +518,43 @@ static int SR_looks_like_function_start(unsigned int sec, uint_fast32_t ofs)
     return 1;
 }
 
+// is the address a jump thunk (jmp rel32) to a function ? (incremental linking table, which has no padding between thunks)
+static int SR_is_jump_thunk(unsigned int sec, uint_fast32_t ofs)
+{
+    ud_t ud_tmp;
+    uint64_t target;
+    uint_fast32_t tsec, tofs, trva;
+    const pdata_entry *function;
+
+    if (ofs >= section[sec].size_in_file) return 0;
+
+    ud_init(&ud_tmp);
+    ud_set_mode(&ud_tmp, 64);
+    ud_set_vendor(&ud_tmp, UD_VENDOR_ANY);
+    ud_set_input_buffer(&ud_tmp, &(section[sec].adr[ofs]), section[sec].size_in_file - ofs);
+    ud_set_pc(&ud_tmp, section[sec].start + ofs);
+
+    if (ud_decode(&ud_tmp) == 0) return 0;
+    if (ud_tmp.mnemonic != UD_Ijmp || ud_tmp.operand[0].type != UD_OP_JIMM || ud_tmp.operand[0].size != 32) return 0;
+
+    target = ud_tmp.pc + (int64_t)ud_tmp.operand[0].lval.sdword;
+    if (!SR_get_section_reladr_exact(target, &tsec, &tofs)) return 0;
+    if (section[tsec].type != ST_CODE) return 0;
+
+    trva = section[tsec].virtaddr + tofs;
+    function = SR_find_pdata_begin(trva);
+    if (function != NULL && function->primary == trva) return 1;
+    if (section_code_list_CanFindEntryEqual(tsec, tofs)) return 1;
+
+    // leaf function (not in exception directory)
+    return (SR_find_pdata(trva) == NULL && SR_looks_like_function_start(tsec, tofs, 0))?1:0;
+}
+
 // address of code is used (lea reg, [rip+X]) - is it a function ?
 static void SR_check_code_reference(unsigned int sec, uint_fast32_t ofs)
 {
     uint_fast32_t rva;
-    const pdata_entry *function;
+    const pdata_entry *function, *previous;
     int valid;
 
     if (section_fixup_list_FindEntryEqual(sec, ofs) != NULL) return;
@@ -536,9 +568,11 @@ static void SR_check_code_reference(unsigned int sec, uint_fast32_t ofs)
         if (function != NULL && function->primary == rva) valid = 1;
 
         // functions without unwind info (leaf functions) are not in exception directory
-        if (!valid && function == NULL && pdata_count != 0 && SR_find_pdata(rva) == NULL && SR_looks_like_function_start(sec, ofs))
+        // (a leaf function can follow another function directly, without padding - e.g. a thunk after a function ending with a tail call)
+        if (!valid && function == NULL && pdata_count != 0 && SR_find_pdata(rva) == NULL)
         {
-            valid = 1;
+            previous = (rva != 0) ? SR_find_pdata(rva - 1) : NULL;
+            if (SR_looks_like_function_start(sec, ofs, previous != NULL && previous->end == rva) || SR_is_jump_thunk(sec, ofs)) valid = 1;
         }
     }
 

@@ -5,6 +5,9 @@ int rva_switch(int x);
 int rva_byte_switch(unsigned int x);
 int rva_array_sum(void);
 int prefixed_jumps(int x);
+int call_thunk(void);
+int with_unwind(void);
+int call_via_thunk(int x);
 
 static const char *names[] = { "zero", "one", "two", "three" };
 static int (*funcs[3])(int) = { rva_switch, 0, 0 };
@@ -53,6 +56,9 @@ void __stdcall start(void)
     out("rva_array_sum() = "); out_int(rva_array_sum()); out("\n");
     for (i = 0; i <= 7; i++) { out("gcc_switch("); out_int(i); out(") = "); out_int(gcc_switch(i)); out("\n"); }
     for (i = 0; i <= 12; i++) { out("prefixed_jumps("); out_int(i); out(") = "); out_int(prefixed_jumps(i)); out("\n"); }
+    out("call_thunk() = "); out_int(call_thunk()); out("\n");
+    out("with_unwind() = "); out_int(with_unwind()); out("\n");
+    for (i = 2; i <= 4; i++) { out("call_via_thunk("); out_int(i); out(") = "); out_int(call_via_thunk(i)); out("\n"); }
     for (i = 0; i < 4; i++) { buffer[i] = names[i][0]; }
     out("buffer = "); out(buffer); out("\n");
     ExitProcess(0);

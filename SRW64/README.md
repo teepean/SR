@@ -213,7 +213,7 @@ Executables with 32-bit absolute relocations must be linked below 2 GB on Window
 * `__CxxFrameHandler4` data of functions with separated code segments is converted only for the first function which uses the data.
 * AVX-512 (EVEX) instructions are not supported.
 * Self-modifying code, code which jumps into the middle of instructions and similar code must be handled using SCI files (or patched).
-* Leaf functions (functions without unwind information) whose address is used only in code are recognized heuristically -- check `--list_invalid_code_fixups`.
+* Leaf functions (functions without unwind information) whose address is used only in code (`lea reg, [rip+X]`) are recognized heuristically: a valid instruction which is aligned to 16 bytes, follows padding (`int3`, `nop`, `ret`) or starts exactly where the unwind information of the previous function ends; jump thunks (`jmp rel32` to a function, e.g. the table of an incrementally linked program) are recognized too -- check `--list_invalid_code_fixups`.
 
 ## Tests
 
