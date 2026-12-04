@@ -12,6 +12,7 @@ Addresses in all files are PS5 addresses (the converted executable adds 0x400000
 |---|---|
 | `interposer` | `libysr.so`: an LD_PRELOAD interposer for the game's `sceAgc*` imports. It counts draws, dispatches and syncs per GPU marker, call sites, marker push sites with callers, and can dump data. |
 | `hooks` | `libsrhooks.so`: game-side hooks linked into the SRW64 build, plus the SCI files (`instruction_replacements.sci`, `global_aliases.sci`, `extern.inc`) that redirect game functions to it. |
+| `guestlib` | `build.sh`: recompiles a converted guest library of the game (e.g. its own `libc.prx`) with SRW64 into a native shared library. |
 | `tools` | Analysis scripts for the converted executable and the interposer's logs. |
 
 ## Interposer (libysr)
@@ -59,6 +60,18 @@ The hooks in `srhooks.c` (all off unless their environment variable is set):
 | `SRH_NATIVE=pdraw` | the particle draw code no longer reads a GPU-written value (an emitter's first particle index) on the CPU: a GPU copy into the draw's user data table is recorded instead (`sceAgcDcbDmaData`). Needed with `particles`: without the CPU read in the finalize recorder, this read would wait for the GPU. A small assembler stub replaces one load in the middle of the function and keeps all registers. |
 
 Profiling tools (`tools/`, numpy): `waitsum.py` sums the wait trace per site; `framechain.py` joins it with the emulator's label, queue and interrupt traces and execute timeline into the per-frame chain (frame-end submit, frame labels, which write released each main-thread wait and how long each leg took); `funcmap.py` builds the maps that `cpuprof.py` uses to attribute nsys CPU samples (SQLite export, DWARF backtraces) in the recompiled code to the original game functions, per thread. `exectree.py` prints one thread's inclusive call tree from an nsys SQLite export in ms per frame (below a root frame, e.g. the emulator's command processor), to split a thread's frame time into its paths. `gcnfootprint.py` lists a dumped shader's memory footprint from its `disgcn.py` disassembly (user-data and pointer-table bytes read, descriptors used, dynamic offsets). `incl.py` gives a thread's inclusive time in ms per frame for a list of function-name substrings, broken stacks included. `tljoin.py` joins an nsys capture with the emulator's execute timeline of the same run (`KYTY_EXEC_TIMELINE`): the samples that fall inside selected operations (by queue, kind, program hash and minimum duration), aggregated by function, which shows what a long operation does even when CPU sampling alone spreads it over broken stacks. `callersof.py` is the reverse view: the call paths above every sample that holds a given frame (e.g. `mprotect` on the execute thread), and `broken.py` lists the outermost known frames of samples whose unwinds lost the thread's root (JIT code, missing unwind info). `gapjoin.py` takes an nsys capture with the Vulkan GPU workload trace and CPU sampling: GPU busy share, the idle gaps ("starved" when the next workload's vkQueueSubmit came after the gap began), and what the emulator's execute thread ran inside the starved gaps (inclusive and leaf frames, off-CPU time from the scheduler events). `rbsites.py` maps the emulator's `[kyty-readback-sites]` log lines (`KYTY_READBACK_SITES=1`: per 10 s the instructions that faulted on GPU-written memory, with count, time and data address) through the same maps, so a CPU read of GPU results that stalls a frame shows up as an original game address and function (host addresses are left for `addr2line` on the emulator library).
+
+## Guest libraries (guestlib)
+
+Besides the executable, a game can ship its own PS5 modules in `app0/sce_module` (e.g. `libc.prx`). The relinker converts them to Linux shared libraries (`<name>.guest.prx`: `ET_DYN` without section headers, exports and imports by NID, local dynamic TLS, initialization stubs in a writable and executable segment) which the converted executable loads as `DT_NEEDED`. SRW64 recompiles them in its shared library mode (see [SRW64/README.md](../../SRW64/README.md#shared-libraries)):
+
+    guestlib/build.sh <game>/app0/sce_module/libc.prx.guest.prx <work dir>   # result: <work dir>/libc.prx.guest.prx_srw64
+
+The script builds with `keep_original_code=no` (no original code is mapped executable) and compares all recompiled instructions with the input (`SRW64/tests/compare_code.py`). The result replaces the converted library at the same path (its runpath is relative to it); to leave the game directory unchanged, bind it over the original for one run:
+
+    bwrap --dev-bind / / --ro-bind <work dir>/libc.prx.guest.prx_srw64 <game>/app0/sce_module/libc.prx.guest.prx <launcher>
+
+Tested with a game's `libc.prx` (about 2,950 exports, 4,968 functions, 293,784 instructions): the game runs with it at the same frame rate as with the converted library. Code addresses in profiles and logs are `loc_<original address + 0x410000>` symbols of the build (`srmap.py` works with the library too).
 
 ## Native passes
 
