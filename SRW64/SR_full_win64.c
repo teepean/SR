@@ -37,6 +37,9 @@
 #include "SR_defs.h"
 #include "SR_vars.h"
 
+// shared library (ELF): calls and jumps to external symbols go through the PLT
+#define PLT_SUFFIX ((InputFormat == INPUT_ELF && ElfSharedLibrary)?" wrt ..plt":"")
+
 extern const char* ud_reg_tab[];
 
 #define REG_RAX 0
@@ -1885,7 +1888,7 @@ int SR_disassemble_offset_win64(unsigned int Entry, uint_fast32_t offset)
                         }
                         else
                         {
-                            sprintf(cResult, "call %s", extrn->proc);
+                            sprintf(cResult, "call %s%s", extrn->proc, PLT_SUFFIX);
                         }
                     }
                     else
@@ -1906,7 +1909,7 @@ int SR_disassemble_offset_win64(unsigned int Entry, uint_fast32_t offset)
                 else if (mi.kind == MEMK_IMPORT && mi.opnum == 0)
                 {
                     mi.extrn->is_used = 1;
-                    sprintf(cResult, "call %s", mi.extrn->proc);
+                    sprintf(cResult, "call %s%s", mi.extrn->proc, PLT_SUFFIX);
                     text = cResult;
 
                     if (SR_disassemble_find_noret(mi.target))
@@ -1931,7 +1934,7 @@ int SR_disassemble_offset_win64(unsigned int Entry, uint_fast32_t offset)
 
                     if (extrn != NULL)
                     {
-                        sprintf(cResult, "jmp %s", extrn->proc);
+                        sprintf(cResult, "jmp %s%s", extrn->proc, PLT_SUFFIX);
                     }
                     else
                     {
@@ -1947,7 +1950,7 @@ int SR_disassemble_offset_win64(unsigned int Entry, uint_fast32_t offset)
                 else if (mi.kind == MEMK_IMPORT && mi.opnum == 0)
                 {
                     mi.extrn->is_used = 1;
-                    sprintf(cResult, "jmp %s", mi.extrn->proc);
+                    sprintf(cResult, "jmp %s%s", mi.extrn->proc, PLT_SUFFIX);
                     text = cResult;
                 }
                 else

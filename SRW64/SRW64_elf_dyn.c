@@ -94,7 +94,11 @@ static unsigned int num_needed = 0;
 static char interp[256];
 static char rpath[1024];
 static uint64_t dt_init = 0, dt_fini = 0;
+static uint64_t *tls_modid_slots = NULL;    // shared library: GOT slots with module ID of this module (DTPMOD64 without symbol)
+static unsigned int num_tls_modid_slots = 0;
 
+
+static int is_exported(unsigned int index);
 
 static int dynrel_compare(const void *p1, const void *p2)
 {
@@ -245,6 +249,19 @@ static int process_relocations(const ELF64_Rela *relocations, uint64_t num_reloc
                 fprintf(stderr, "Warning: IRELATIVE relocation is not supported in dynamically linked executable: 0x%" PRIx64 "\n", address);
                 break;
             case R_X86_64_DTPMOD64:
+                if (ElfSharedLibrary && sym == 0)
+                {
+                    // module ID of the shared library itself (local dynamic TLS) - filled at initialization (elf_shlib_init.c)
+                    uint64_t *slots;
+
+                    slots = (uint64_t *) realloc(tls_modid_slots, (num_tls_modid_slots + 1) * sizeof(uint64_t));
+                    if (slots == NULL) return -1;
+                    tls_modid_slots = slots;
+                    tls_modid_slots[num_tls_modid_slots] = address;
+                    num_tls_modid_slots++;
+                    break;
+                }
+                // fallthrough
             case R_X86_64_DTPOFF64:
                 fprintf(stderr, "Warning: general dynamic TLS relocation is not supported: 0x%" PRIx64 " (%s)\n", address, dynsyms[sym].name);
                 break;
@@ -926,7 +943,9 @@ int SR_elf_dyn_process(void)
         }
 
         // symbol defined in executable or object copied into executable - GOT entry contains its (original) address
-        if (!dynsyms[got_slots[index].sym].imported || dynsyms[got_slots[index].sym].copy)
+        // (shared library: exported symbols stay preemptible - accesses use GOT of the new library like imports)
+        if ((!dynsyms[got_slots[index].sym].imported || dynsyms[got_slots[index].sym].copy) &&
+            !(ElfSharedLibrary && is_exported(got_slots[index].sym)))
         {
             if (got_slots[index].type != R_X86_64_TPOFF64 &&
                 elf_own_symbol_string(buf, got_slots[index].sym, 0) == 0 &&
@@ -952,7 +971,8 @@ int SR_elf_dyn_process(void)
     // data relocations with symbols
     for (index = 0; index < num_data_relocs; index++)
     {
-        if (!dynsyms[data_relocs[index].sym].imported || dynsyms[data_relocs[index].sym].copy)
+        if ((!dynsyms[data_relocs[index].sym].imported || dynsyms[data_relocs[index].sym].copy) &&
+            !(ElfSharedLibrary && is_exported(data_relocs[index].sym)))
         {
             if (elf_own_symbol_string(buf, data_relocs[index].sym, data_relocs[index].addend) == 0 &&
                 set_data_string(data_relocs[index].address, buf) == 0) written++;
@@ -1120,7 +1140,25 @@ void SR_elf_dyn_write_exports(FILE *fout)
         }
         if (k < index) continue;
 
-        if (export_label(label, dynsyms[index].value)) continue;
+        if (dynsyms[index].type == STT_TLS)
+        {
+            // value of TLS symbol is offset in TLS template (start of first TLS section with data)
+            unsigned int sec, tls_sec;
+
+            tls_sec = num_sections;
+            for (sec = 0; sec < num_sections; sec++)
+            {
+                if (section[sec].tls && section[sec].type != ST_UDATA && (tls_sec == num_sections || section[sec].start < section[tls_sec].start)) tls_sec = sec;
+            }
+            if (tls_sec == num_sections)
+            {
+                fprintf(stderr, "Warning: TLS symbol is not exported (no TLS data section): %s\n", dynsyms[index].name);
+                continue;
+            }
+            SR_get_label_def(label, section[tls_sec].start);
+            sprintf(&(label[strlen(label)]), "+0x%" PRIx64, dynsyms[index].value - ElfLoadBias); // (load bias was added to defined symbols)
+        }
+        else if (export_label(label, dynsyms[index].value)) continue;
 
         if (dynsyms[index].type == STT_FUNC || dynsyms[index].type == STT_GNU_IFUNC)
         {
@@ -1138,6 +1176,20 @@ void SR_elf_dyn_write_exports(FILE *fout)
 
         if (strcmp(dynsyms[index].name, "_init") == 0) has_init = 1;
         if (strcmp(dynsyms[index].name, "_fini") == 0) has_fini = 1;
+    }
+
+    // shared library: GOT slots with module ID of this module (TLS), filled by srw_shlib_init (x64-support/elf_shlib_init.c)
+    if (ElfSharedLibrary)
+    {
+        fprintf(fout, "\n; GOT slots with TLS module ID of this library (filled at initialization: x64-support/elf_shlib_init.c)\n");
+        fprintf(fout, "section .data\nalign 8\nglobal srw_tls_modid_count:data hidden\nglobal srw_tls_modid_slots:data hidden\n");
+        fprintf(fout, "srw_tls_modid_count: dq %u\nsrw_tls_modid_slots:\n", num_tls_modid_slots);
+        for (index = 0; index < num_tls_modid_slots; index++)
+        {
+            SR_get_label(label, tls_modid_slots[index]);
+            fprintf(fout, "dq %s\n", label);
+        }
+        if (num_tls_modid_slots != 0) fprintf(stderr, "\tTLS module ID slots of shared library: %u\n", num_tls_modid_slots);
     }
 
     // DT_INIT, DT_FINI (the linker uses symbols _init, _fini)
@@ -1268,6 +1320,9 @@ const char *SR_elf_dyn_interp(void)
 
 void SR_elf_dyn_free(void)
 {
+    if (tls_modid_slots != NULL) free(tls_modid_slots);
+    tls_modid_slots = NULL;
+    num_tls_modid_slots = 0;
     if (dyn_strings != NULL) free(dyn_strings);
     if (dynsyms != NULL)
     {

@@ -35,6 +35,9 @@ no build system).
 * `libudis86/decode.c`: operand size tables (`/o`) of instructions with 3-byte
   VEX prefix use VEX.W (previously REX.W was always 0 during the table lookup,
   so `vpextrq` was invalid).
+* `libudis86/decode.c`: near relative branches (`OP_J`) in 64-bit mode with REX.W and the operand size
+  prefix use a 32-bit displacement (REX.W overrides `66`); the TLS general dynamic sequence of shared
+  libraries `66 66 48 e8 <rel32>` (`call __tls_get_addr`) was decoded with a 16-bit displacement.
 * `docs/x86/optable.xml`: `psadbw` uses VEX.L (`vpsadbw ymm` was decoded as `xmm`), `pextrq` uses REX.X / VEX.X
   (the index register of a memory operand lost its high bit: `r11` became `rbx`) -- found by comparing all
   instructions of a large recompiled program with the original (about 5.5 million instructions).

@@ -227,6 +227,30 @@ else
 fi
 
 
+# test 6b: shared library (shared library mode): exports, function pointers, PLT calls, callbacks, local dynamic TLS
+#          (module ID filled at initialization), exported TLS variable, constructor/destructor, COPY relocation of
+#          exported data in the program (preemptible symbols)
+mkdir -p "$WORK/linux_shlib/orig" "$WORK/linux_shlib/recompiled"
+cd "$WORK/linux_shlib" || exit 1
+if gcc -O2 -fPIC -shared -Wl,-soname,libtest_shlib.so -o orig/libtest_shlib.so "$TESTS_DIR/linux_shlib/test_shlib.c" &&
+   gcc -O2 -pthread -o test_shlib_main "$TESTS_DIR/linux_shlib/test_shlib_main.c" -Lorig -ltest_shlib
+then
+    LD_LIBRARY_PATH=orig ./test_shlib_main arg1 > expected_shlib.txt 2>&1; echo "exit code $?" >> expected_shlib.txt
+    if RESULT=$("$TESTS_DIR/roundtrip_elf.sh" orig/libtest_shlib.so "$WORK/linux_shlib/srw64_shlib"); then
+        cp "$RESULT" recompiled/libtest_shlib.so
+        LD_LIBRARY_PATH=recompiled ./test_shlib_main arg1 > actual_shlib.txt 2>&1; echo "exit code $?" >> actual_shlib.txt
+        compare expected_shlib.txt actual_shlib.txt "Linux shared library libtest_shlib.so (elf64)"
+    else
+        echo "$RESULT"
+        echo "FAIL: Linux shared library - recompilation failed"
+        FAILED=1
+    fi
+else
+    echo "FAIL: Linux shared library - compilation failed"
+    FAILED=1
+fi
+
+
 # test 7 (optional): Linux system tools (dynamically linked, usually stripped PIE executables of the distribution)
 if [ -n "$SYSTEM_TOOLS" ]; then
     mkdir -p "$WORK/system_tools"

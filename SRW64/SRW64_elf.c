@@ -399,6 +399,28 @@ static uint64_t elf_va_to_offset(const ELF64_Ehdr *header, const ELF64_Phdr *seg
     return 0;
 }
 
+// value of dynamic tag (from PT_DYNAMIC, 0 = not found)
+static uint64_t elf_dynamic_tag(const uint8_t *file, int64_t file_size, const ELF64_Ehdr *header, const ELF64_Phdr *segments, int64_t tag)
+{
+    unsigned int index;
+    uint64_t num, k;
+
+    for (index = 0; index < header->e_phnum; index++)
+    {
+        const ELF64_Phdr *ph = &(segments[index]);
+        const ELF64_Dyn *dyn;
+
+        if (ph->p_type != PT_DYNAMIC || (int64_t)(ph->p_offset + ph->p_filesz) > file_size) continue;
+        dyn = (const ELF64_Dyn *)(file + ph->p_offset);
+        num = ph->p_filesz / sizeof(ELF64_Dyn);
+        for (k = 0; k < num && dyn[k].d_tag != DT_NULL; k++)
+        {
+            if (dyn[k].d_tag == tag) return dyn[k].d_val;
+        }
+    }
+    return 0;
+}
+
 static int elf_add_segment_sections(const uint8_t *file, int64_t file_size, const ELF64_Ehdr *header, const ELF64_Phdr *segments, uint64_t *max_section_end, int is_dynamic)
 {
     elf_region special[24], pieces[256];
@@ -666,6 +688,19 @@ static int elf_add_segment_sections(const uint8_t *file, int64_t file_size, cons
                 {
                     // code: executable and not writable, data: writable
                     pieces[num_pieces].type = ((ph->p_flags & 1) && !(ph->p_flags & 2))?ST_CODE:((ph->p_flags & 2)?ST_DATA:ST_RDATA);
+                    if (ElfSharedLibrary && (ph->p_flags & 1) && (ph->p_flags & 2))
+                    {
+                        // writable and executable segment of shared library (converted libraries: initialization stubs): code if it contains DT_INIT or DT_FINI
+                        uint64_t init, fini;
+
+                        init = elf_dynamic_tag(file, file_size, header, segments, DT_INIT);
+                        fini = elf_dynamic_tag(file, file_size, header, segments, DT_FINI);
+                        if ((init != 0 && init + ElfLoadBias >= position && init + ElfLoadBias < boundary) ||
+                            (fini != 0 && fini + ElfLoadBias >= position && fini + ElfLoadBias < boundary))
+                        {
+                            pieces[num_pieces].type = ST_CODE;
+                        }
+                    }
                     if (piece_count == 0) snprintf(names[num_pieces], sizeof(names[0]), ".load%u", index);
                     else snprintf(names[num_pieces], sizeof(names[0]), ".load%u.%u", index, piece_count);
                     piece_count++;
@@ -788,23 +823,32 @@ int SRW64_LoadElf(const uint8_t *file, int64_t file_size)
 
     ElfLoadBias = 0;
     ElfPie = 0;
+    ElfSharedLibrary = 0;
     ElfRelocatedPointers = 0;
     if (header->e_type == ET_DYN)
     {
-        int has_interp;
+        int has_interp, has_dynamic;
 
         has_interp = 0;
+        has_dynamic = 0;
         if (header->e_phoff != 0 && header->e_phentsize == sizeof(ELF64_Phdr) && (int64_t)(header->e_phoff + header->e_phnum * sizeof(ELF64_Phdr)) <= file_size)
         {
             for (index = 0; index < header->e_phnum; index++)
             {
                 if (((const ELF64_Phdr *) (file + header->e_phoff))[index].p_type == PT_INTERP) has_interp = 1;
+                if (((const ELF64_Phdr *) (file + header->e_phoff))[index].p_type == PT_DYNAMIC) has_dynamic = 1;
             }
         }
 
-        if (!has_interp || header->e_entry == 0)
+        if (!has_interp && has_dynamic)
         {
-            fprintf(stderr, "Error: shared libraries and static-pie executables are not supported\n");
+            // shared library - recompiled into a shared library (linked with -shared), exported symbols are the entries
+            ElfSharedLibrary = 1;
+            fprintf(stderr, "\tShared library\n");
+        }
+        else if (!has_interp || header->e_entry == 0)
+        {
+            fprintf(stderr, "Error: static-pie executables are not supported\n");
             return -1;
         }
 
@@ -1057,13 +1101,28 @@ int SRW64_LoadElf(const uint8_t *file, int64_t file_size)
     // address of recompiled code
     CodeBase = ((max_section_end + UINT64_C(0xfffff)) & ~UINT64_C(0xfffff)) + UINT64_C(0x100000);
 
-    // entry point
-    if (!SR_get_section_reladr_exact(header->e_entry + ElfLoadBias, &EIPObjectNum, &EIP))
+    // entry point (shared library: DT_INIT, the exported symbols are code entries too)
     {
-        fprintf(stderr, "Error: entry point is not in any section\n");
-        return -1;
+        uint64_t entry;
+
+        entry = header->e_entry;
+        if (ElfSharedLibrary)
+        {
+            entry = elf_dynamic_tag(file, file_size, header, segments, DT_INIT);
+            if (entry == 0)
+            {
+                fprintf(stderr, "Error: shared library without DT_INIT\n");
+                return -1;
+            }
+        }
+
+        if (!SR_get_section_reladr_exact(entry + ElfLoadBias, &EIPObjectNum, &EIP))
+        {
+            fprintf(stderr, "Error: entry point is not in any section\n");
+            return -1;
+        }
+        fprintf(stderr, "\t%s: 0x%" PRIx64 "\n", ElfSharedLibrary?"Entry point (DT_INIT)":"Entry point", entry + ElfLoadBias);
     }
-    fprintf(stderr, "\tEntry point: 0x%" PRIx64 "\n", header->e_entry + ElfLoadBias);
 
     // functions from symbol table
     {

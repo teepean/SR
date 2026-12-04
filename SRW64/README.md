@@ -132,7 +132,7 @@ Replacement code (hooks): *instruction_replacements.sci* can replace an instruct
 ## Linux executables (ELF64)
 
 Statically linked executables (`gcc -static -no-pie`), dynamically linked executables (older Linux programs and games, for example FTL: Faster Than Light) and position independent executables (PIE -- current Linux programs) are supported.
-Static-pie executables and shared libraries are not supported.
+Shared libraries are supported too (see [Shared libraries](#shared-libraries)); static-pie executables are not supported.
 
 Executables which are not position independent don't contain relocations, so pointers in data can't be found reliably.
 Therefore all sections except code keep their original addresses and only the recompiled code is moved (to a new address after the original image, printed as *Address of recompiled code*).
@@ -183,6 +183,23 @@ Dynamically linked executables use the same shared libraries as the original exe
         fixup_elf.py program output.imports     # only if output.imports contains lines "copy"
 
 The script [tests/roundtrip_elf.sh](tests/roundtrip_elf.sh) does all steps.
+
+### Shared libraries
+
+Shared libraries (`ET_DYN` with dynamic section and without interpreter, e.g. libraries converted from other platforms) are recompiled into a new shared library (`Shared library` in the output of SRW64):
+
+* The library is placed like a position independent executable (address 0x410000 or higher), the new library is linked with `ld -shared`; all references from code are RIP-relative and pointers in data come from relative relocations, so the new library is position independent too (it's loaded at any address).
+* Code entries: exported functions, `DT_INIT` (used as entry point), `DT_FINI` and functions from `.eh_frame`. A writable and executable segment piece which contains `DT_INIT` or `DT_FINI` (initialization stubs added by converters) is code.
+* Calls and jumps to imported symbols use the PLT (`call symbol wrt ..plt`). Accesses to exported symbols through GOT and data relocations with exported symbols stay symbolic (the symbols remain preemptible, e.g. by COPY relocations of a program).
+* Exported TLS symbols are defined relative to the start of the TLS template (`label+offset` in section `srw.tdata`).
+* Local dynamic TLS: GOT slots with the module ID of the library itself (`R_X86_64_DTPMOD64` without symbol) are listed in table `srw_tls_modid_slots` (hidden symbols `srw_tls_modid_slots`, `srw_tls_modid_count`); [x64-support/elf_shlib_init.c](x64-support/elf_shlib_init.c) fills them with the module ID (`dl_iterate_phdr`) and calls the original `DT_INIT` function -- link it with `-init=srw_shlib_init`. General dynamic TLS relocations with symbols are not supported (warning).
+
+        nasm -f elf64 -O1 -w-number-overflow -i<path to SRW64/x64-support>/ output.asm -o output.o
+        objcopy @output.symrename output.o      # only if output.symrename exists
+        gcc -c -O2 -fPIC <path to SRW64/x64-support>/elf_shlib_init.c -o elf_shlib_init.o
+        ld -shared -z noexecstack -soname <soname> <arguments printed by mkstubs_elf.py without -dynamic-linker> --eh-frame-hdr -T output.ld output.o elf_shlib_init.o -init=srw_shlib_init -o library.so
+
+[tests/roundtrip_elf.sh](tests/roundtrip_elf.sh) does these steps for shared libraries too.
 
 ### Executables which are not large address aware
 

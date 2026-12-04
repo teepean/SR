@@ -113,7 +113,7 @@ int SR_disassemble_convert_cjump(char *dst, const char *modifier, uint64_t addre
         extrn->is_used = 1;
 
         // print label to string
-        sprintf(&(dst[strlen(dst)]), " %s", extrn->proc);
+        sprintf(&(dst[strlen(dst)]), " %s%s", extrn->proc, (InputFormat == INPUT_ELF && ElfSharedLibrary)?" wrt ..plt":"");
     }
     else
     {

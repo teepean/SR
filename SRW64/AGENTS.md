@@ -2,7 +2,7 @@
 
 SRW64 statically recompiles 64-bit Windows executables (PE32+, x86-64) into relocatable NASM x64 source.
 The output can be built into a new Windows executable (win64) or linked into a Linux program (elf64) together with replacement code.
-64-bit Linux executables (ELF64 -- statically linked, dynamically linked, PIE) are supported too: data stays at original addresses (PIE: at 0x410000 + original address), only code is moved (see "Linux executables" in README.md).
+64-bit Linux executables (ELF64 -- statically linked, dynamically linked, PIE) and shared libraries are supported too: data stays at original addresses (PIE: at 0x410000 + original address), only code is moved (see "Linux executables" in README.md).
 User documentation (formats of SCI files, options, output conventions) is in [README.md](README.md) -- read it before changing behavior.
 
 ## Build

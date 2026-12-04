@@ -2089,7 +2089,14 @@ decode_operand(struct ud           *u,
       operand->size = 16;
       break;
     case OP_J :
-      decode_imm(u, size, operand);
+      /* SRW64: in 64-bit mode REX.W overrides the operand size prefix also for
+       * near relative branches (TLS general dynamic sequence
+       * "66 66 48 e8 rel32" = call __tls_get_addr), the displacement is 32-bit */
+      if (u->dis_mode == 64 && REX_W(u->pfx_rex) && resolve_operand_size(u, size) == 16) {
+        decode_imm(u, 32, operand);
+      } else {
+        decode_imm(u, size, operand);
+      }
       operand->type = UD_OP_JIMM;
       break ;
     case OP_R :

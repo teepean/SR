@@ -47,6 +47,7 @@ EXTERNAL_VARIABLE uint8_t *SR_CodeBase;                 // allocated data
 EXTERNAL_VARIABLE int InputFormat;                      // INPUT_PE or INPUT_ELF
 EXTERNAL_VARIABLE uint64_t CodeBase;                    // address of recompiled code (ELF)
 EXTERNAL_VARIABLE int ElfPie;                           // position independent executable (ELF)
+EXTERNAL_VARIABLE int ElfSharedLibrary;                 // shared library (ELF, also ElfPie) - linked again as shared library
 EXTERNAL_VARIABLE int ElfRelocatedPointers;             // pointers to code are known from relocations (position independent executable, executable with relative relocations)
 EXTERNAL_VARIABLE uint64_t ElfLoadBias;                 // address of position independent executable (ELF)
 EXTERNAL_VARIABLE uint64_t ElfHeadersBase;              // address of headers of new executable (ELF, 0 = image base)

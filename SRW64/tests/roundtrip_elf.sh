@@ -1,7 +1,7 @@
 #! /bin/sh
 #
-# Recompiles 64-bit Linux executable (ELF64, not position independent, statically or dynamically linked)
-# with SRW64 into new Linux executable.
+# Recompiles 64-bit Linux executable (ELF64, statically or dynamically linked, PIE) or shared library
+# with SRW64 into new Linux executable (shared library).
 #
 # usage: roundtrip_elf.sh <executable> <work directory>
 #
@@ -71,7 +71,15 @@ fi
 
 # link (sections are placed by the generated linker script)
 # (--eh-frame-hdr: the unwinder finds the new .eh_frame of the recompiled code using PT_GNU_EH_FRAME)
-if [ -f "$NAME.imports" ]; then
+if grep -q "^	Shared library" srw64.err; then
+    # shared library: linked again as shared library (same soname), the initialization wrapper fills TLS module IDs
+    # (x64-support/elf_shlib_init.c) and calls the original DT_INIT function
+    LINK_ARGS=$(python3 "$TESTS_DIR/mkstubs_elf.py" "$NAME.imports" stubs | sed 's/-dynamic-linker [^ ]*//') || { echo "creating stub libraries failed"; exit 1; }
+    SONAME=$(readelf -dW "$NAME" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+    ${CC:-gcc} -c -O2 -fPIC "$SUPPORT_DIR/elf_shlib_init.c" -o elf_shlib_init.o || { echo "compiling elf_shlib_init.c failed"; exit 1; }
+    # shellcheck disable=SC2086
+    "$LD" -shared -z noexecstack ${SONAME:+-soname "$SONAME"} $LINK_ARGS --eh-frame-hdr -T "$NAME.ld" "$NAME.o" elf_shlib_init.o -init=srw_shlib_init $LDFLAGS_EXTRA -o "${NAME}_srw64" 2> ld.err || { cat ld.err; echo "linking failed"; exit 1; }
+elif [ -f "$NAME.imports" ]; then
     # dynamically linked executable: stub libraries with imported symbols (the real libraries are used at runtime)
     LINK_ARGS=$(python3 "$TESTS_DIR/mkstubs_elf.py" "$NAME.imports" stubs) || { echo "creating stub libraries failed"; exit 1; }
     # shellcheck disable=SC2086
