@@ -2,7 +2,9 @@
 // translatedShaders.cpp, check mode). a = translated outputs, b = Kyty's outputs (or a second translated run),
 // s = the outputs before the dispatch (dwords); result (16 dwords): [0] dwords that differ, [1] of them beyond 1e-3
 // relative (both normal floats) or differing as other values, [2] first beyond, [3] first difference, [4]/[5] a/b at
-// [2], [6]/[7] a/b at [3], [8] dwords a changed (a != s), [9] dwords b changed. mode 1: fetch [4]..[7].
+// [2], [6]/[7] a/b at [3], [8] dwords a changed (a != s), [9] dwords b changed, [10]/[11] wrapping sum of all dwords of
+// a / b, [12]/[13] wrapping sum of a hash of each dword of a / b (equal sums = the same dwords in another order, e.g. a
+// list filled through atomics), [14] 0x53554d31 (the sums are present). mode 1: fetch [4]..[7], set [14].
 // build: glslc --target-env=vulkan1.3 -O -o compare.spv compare.comp
 #version 460
 #extension GL_EXT_buffer_reference : require
@@ -22,6 +24,11 @@ layout(push_constant) uniform Push {
     uint     mode;
 } pc;
 
+uint mix(uint x) {   // lowbias32
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
 bool normal_float(uint bits) {
     uint e = (bits >> 23) & 0xffu;
     return e != 0u && e != 0xffu;
@@ -35,15 +42,18 @@ void main() {
             uint big = r.v[2], first = r.v[3];
             if (big < pc.count) { r.v[4] = a.v[big]; r.v[5] = b.v[big]; }
             if (first < pc.count) { r.v[6] = a.v[first]; r.v[7] = b.v[first]; }
+            r.v[14] = 0x53554d31u;
         }
         return;
     }
     uint stride = gl_NumWorkGroups.x * 256u;
     uint differ = 0u, beyond = 0u, first = 0xffffffffu, first_beyond = 0xffffffffu, changed_a = 0u, changed_b = 0u;
+    uint sum_a = 0u, sum_b = 0u, mix_a = 0u, mix_b = 0u;
     for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
         uint x = a.v[i], y = b.v[i], z = s.v[i];
         changed_a += x != z ? 1u : 0u;
         changed_b += y != z ? 1u : 0u;
+        sum_a += x; sum_b += y; mix_a += mix(x); mix_b += mix(y);
         if (x == y) continue;
         differ++;
         first = min(first, i);
@@ -67,4 +77,8 @@ void main() {
     }
     if (changed_a != 0u) atomicAdd(r.v[8], changed_a);
     if (changed_b != 0u) atomicAdd(r.v[9], changed_b);
+    if (sum_a != 0u) atomicAdd(r.v[10], sum_a);
+    if (sum_b != 0u) atomicAdd(r.v[11], sum_b);
+    if (mix_a != 0u) atomicAdd(r.v[12], mix_a);
+    if (mix_b != 0u) atomicAdd(r.v[13], mix_b);
 }
