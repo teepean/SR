@@ -99,12 +99,29 @@ the GPU time of each command buffer):
 
 About 440 operations per frame run alone between two barriers and the command buffers made of them take about half
 of the GPU-busy time. A first reading of the stop costs alone (section 2) had called the serial stops a small matter;
-that was wrong. Which programs these are and which barriers cut them apart is not known yet. The title's own command
-stream has no sync between its particle dispatches (the largest group of small dispatches), so the stops may come
-from the emulator; candidates are image state transitions, upload copies and the barriers around readback service.
-An earlier test that dropped all layout-keeping image barriers changed nothing in fps (the frame may have been held
-by the command thread then), so whether this GPU time converts to frame time is open too. Method note: a timeline
-capture with API calls is enough for this table; no new run was needed.
+that was too quick. But "half of the GPU time is lost overlap" is wrong as well, as the next run showed.
+
+A counter at record time (per program: dispatches, runs started, lone, and what was recorded since the previous
+dispatch: barrier call site, copy, guest sync, readback service, submit), priced with each program's GPU time per
+dispatch, walking:
+
+| lone dispatches per frame | count | GPU time alone |
+|---|---|---|
+| big ones (100 us or more each: light culling, probes, fog, upscaler; long anyway) | 31 | 10.8 ms |
+| small ones, the title's own sync in front (its order; stays) | 152 | 2.0 ms |
+| small ones, an upload copy in front | 66 | 1.8 ms |
+| small ones, an emulator image conversion job in front | 41 | 1.0 ms |
+| small ones, an image state barrier in front | 76 | 0.9 ms |
+| small ones, other (readback service, submit, other barriers) | 35 | 0.7 ms |
+| the emulator's own conversion jobs (lone, time not known) | 133 | ? |
+
+So about 4 ms of 31 ms of GPU time per frame is overlap lost to the emulator's own stops, another 2 ms to the title's
+order, and the largest share of the "lone" time is big jobs that would take as long in a run. The particle updates,
+the largest group of small dispatches (240 per frame), were NOT in the lone set: they sit in runs of ten. The guess
+"the lone operations are the particle dispatches" was made from matching counts and was refuted by this counter
+before anything was built on it. Stand-alone check of one particle program: 7.4 us per dispatch with a barrier
+between dispatches, 0.45 us in a barrier-free run, so the overlap factor itself is real (x16); it applies to fewer
+dispatches than the capture suggested.
 
 A lone warp runs one dependent instruction per ~2-5 ns, so the latency of a small dispatch is its executed path
 length. The emulator's SPIR-V for the title's small compute programs has 3.7-7 work instructions per guest instruction
