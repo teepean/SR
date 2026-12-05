@@ -128,6 +128,36 @@ length. The emulator's SPIR-V for the title's small compute programs has 3.7-7 w
 (after spirv-opt -O; masks, selects, bounds checks, and a two-warp exchange through workgroup memory for every
 cross-lane step), so shorter translated code is the second way to cut the same time.
 
+## 3b. What paces the frame: two causal tests (after fixes 1 and 2)
+
+Counters and traces say where time is spent, not what the frame waits for. Two injections answer that.
+
+Extra GPU work: one extra serial compute job before every flip (a loop of N steps in a one-thread dispatch).
+
+| extra GPU time per frame | standing frame | walking frame |
+|---|---|---|
+| none | 32.44 ms | 39.40 ms |
+| +0.99 ms | +1.15 ms | +1.20 ms |
+| +3.0 ms | +2.20 ms | +2.71 ms |
+
+Extra time on the command thread: 2 us added to every draw, or to every dispatch.
+
+| added per frame (standing / walking) | standing frame | walking frame |
+|---|---|---|
+| to draws: ~2.6 / ~3.9 ms | +0.56 ms | +0.19 ms |
+| to dispatches: ~4.3 / ~5.0 ms | +1.13 ms | +0.35 ms |
+
+A millisecond of GPU work costs about a millisecond of frame. A millisecond of command-thread time costs 0.05-0.07 ms
+walking and 0.2-0.26 ms standing. So with the two fixes below in, the GPU paces the frame and the command thread has
+slack: splitting or speeding up the command thread further is not worth building, and 30 fps walking means about
+6 ms less GPU time per frame. Before the fixes the same delay test gave about 1:1 after 3 ms of slack (the fixes
+took ~7 ms out of the command thread's walking frame), so the answer moves with the build: repeat the test. A
+prediction made from traces alone ("draw time converts at 0.7 or more") was wrong by an order of magnitude.
+
+GPU time of a walking frame (30.6 ms, timeline capture): draws ~9, 31 large compute dispatches 10.8, small
+dispatches that run alone 6.5 (section 3a), small overlapped dispatches 1-2, the emulator's own jobs and copies the
+rest.
+
 ## 4. Fix 1: the bindless texture table tracker re-checked 10x too much (`heapranges.py`)
 
 The emulator mirrors the title's texture descriptor tables ("image heap"). On a change it recorded the first and
@@ -184,6 +214,10 @@ go to the one readback queue (queue 0 of the family). Not measured there.
   nothing. Skipping the packer altogether is worth +0.8..1.0 fps, but that is the packer's own work.
 - **Lane pairs instead of the two-subgroup split** for 64-lane programs on 32-lane hardware: slower in 296 of 332
   programs (one warp runs twice the instructions). Barriers inside a program are not the cost.
+- **A lower internal resolution** (through the title's own dynamic-resolution table, 1080p output): 900p saves
+  0.4-0.6 ms per frame, 720p 1.7-1.8 ms. Only ~3 ms of the GPU time scale with the pixel count; compute dominates.
+- **Leaving out image barriers between dispatches that write the same image again**: 0.5 fps lower. The image
+  barriers in front of the lone dispatches are mostly real layout changes (general <-> read-only, ~360 per frame).
 - Replaying false-sharing reads on the CPU copy (a served read leaves the page protected, the next read faults
   again) and spinning instead of sleeping on either side of the hand-over: flat.
 - Dropped before any fps run: a readback worker thread (the delay test of section 1 said it cannot pay) and a later
@@ -213,10 +247,19 @@ Measured against level 3's promise: halving the command thread's resolution work
 resolution was not what held the frame. Level 3 pays only together with memory shared in place (no uploads, no
 write tracking, no readbacks) and a thinner command path.
 
+## 8a. For scale: a native PC program of the same engine family
+
+An API capture of a PC port of an earlier title of the same engine, same machine, 1440p, gameplay stretches, per
+frame: 601-633 dispatches (+9-19 indirect), 1,109-1,849 draws, 51-78 render passes, 193-305 barrier calls, 40-54
+command buffers, 9.5-12.7 queue submits, one fence wait, descriptor heap + push data instead of descriptor sets.
+65-122 dispatches run alone; 329-401 one-group dispatches sit in one or two runs of 140-680.
+The emulated frame (other game, heavier): ~2,300 dispatches, 1,300-1,950 draws, ~1,800 barrier calls, 83-101 command
+buffers, 93 submits, 430-540 lone dispatches. So about 4x the dispatches, 6-9x the barrier calls and 8x the submits
+for a comparable number of draws: the native program keeps its small compute work in long uninterrupted runs.
+
 ## 9. Open
 
-- Causal test of the GPU side (a fixed extra compute job per frame: does the frame grow by the same amount?) and
-  of draw-phase time per operation kind.
+- Draw-phase time per operation kind (the GPU-side causal test is done: section 3b).
 - Section 3a: name the lone operations and what cuts them apart (per-program counters at record time), then keep
   them in one run.
 - The hand-over of each readback to the command thread costs ~0.1 ms, about 170 times per frame; cause unknown.
