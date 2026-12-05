@@ -228,7 +228,7 @@ go to the one readback queue (queue 0 of the family). Not measured there.
   their own wait had passed on. The parser resolves waits ahead of execution from label writes that are parsed but
   not yet executed, so "the wait passed" does not mean "the writer has run". Holding each priority operation until
   that writer has executed removes every wrong frame and costs more than the two queues had gained (-0.7 fps
-  standing, -0.8 walking against the old setting). Reverted to the one queue. The A/B that had admitted the change
+  standing, -0.8 walking against the old setting), so the old one-queue setting is the better one. The A/B that had admitted the change
   compared frame rates and draw counts per window; one wrong frame every few seconds passes both.
 - **A lower internal resolution** (through the title's own dynamic-resolution table, 1080p output): 900p saves
   0.4-0.6 ms per frame, 720p 1.7-1.8 ms. Only ~3 ms of the GPU time scale with the pixel count; compute dominates.
