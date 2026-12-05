@@ -95,6 +95,10 @@ Result: tracker work per walking frame 3.37 -> 1.02 ms, walking 23.3 -> 25.3 fps
 General lesson: look for "first..last" dirty tracking over sparse changes. It is cheap to write, exact, and
 pathological exactly when the camera moves.
 
+Upstream note: the patch is for the image heap of our base (AnyKyty of 2026-11-22). The AnyKyty head of 2026-12-04
+has a reworked image heap that keeps the written byte runs itself; the patch does not apply there and should not be
+needed.
+
 ## 5. Fix 2: head-of-line blocking in the readback queue (`rbfast.py`)
 
 While walking the command thread stopped ~8 times per frame for 0.5-0.7 ms to fetch GPU-written table data that
@@ -114,7 +118,11 @@ reads on the second queue too gave +0.5 walking but -1.2 fps in the first second
 not used.
 
 Both fixes together against the setup before: walking 23.65 -> 25.40 fps (+7.4 %, 4 + 4 mirrored runs), standing
-equal.
+equal. In a second scene (open field, 650-770 draws in view, 36-37 fps, a route with two turns) they change nothing
+(36.9 / 36.8 fps, 2 + 2 runs): the gain is where many draws and table changes meet.
+
+Upstream note: in the AnyKyty head of 2026-12-04 the game threads' reads and the command thread's own reads still
+go to the one readback queue (queue 0 of the family). Not measured there.
 
 ## 6. Did not help, or hurt
 
@@ -130,8 +138,10 @@ equal.
 - **Lane pairs instead of the two-subgroup split** for 64-lane programs on 32-lane hardware: slower in 296 of 332
   programs (one warp runs twice the instructions). Barriers inside a program are not the cost.
 - Replaying false-sharing reads on the CPU copy (a served read leaves the page protected, the next read faults
-  again), a readback worker thread, spinning instead of sleeping on either side of the hand-over, a later start
-  for the texture collector: all flat.
+  again) and spinning instead of sleeping on either side of the hand-over: flat.
+- Dropped before any fps run: a readback worker thread (the delay test of section 1 said it cannot pay) and a later
+  start for the texture collector (a counter showed the re-created textures came from the array rebuild above, not
+  from the collector).
 
 ## 7. Lowering 64-lane programs to 32-lane hardware: two traps
 

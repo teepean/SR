@@ -58,7 +58,7 @@ rep(C, """	std::atomic<uint64_t> new_entries {0}, changed_words {0};   // E5 cen
 
 rep(C, """constexpr uint32_t LargeTableIdleFrames = 32;
 """, """constexpr uint32_t LargeTableIdleFrames = 32;
-// sr64-9f heapranges.py: KYTY_HEAP_CHANGED_RANGES = log (2) | 1 | check (3), see SR64-work/e5/plog/heapranges.py
+// sr64-9f heapranges.py: KYTY_HEAP_CHANGED_RANGES = log (2) | 1 | check (3), see the header of heapranges.py
 int HeapChangedRanges() {
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_HEAP_CHANGED_RANGES");
