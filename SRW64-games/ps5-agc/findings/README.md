@@ -18,6 +18,7 @@ Contents of this directory:
 | `emulator-patches/heapranges.py` | fix 1 below, as an idempotent patch script for the emulator tree |
 | `emulator-patches/rbfast.py` | fix 2 below (the script expects my counter patches in the tree; the change itself is three small edits, see below) |
 | `emulator-patches/psr0ee7.py` | section 9: a ray tracing library build recognised by its code, so the emulator's native BVH refit replaces its passes |
+| `emulator-patches/psrcheck.py`, `psrroot.py` | section 9: the check that compares the native refit with the guest passes, and the fix for what it found |
 
 ## 1. Method: what worked
 
@@ -306,8 +307,18 @@ compute dispatches 3,892 against 2,123, and 1,239 indirect dispatches with THREA
   one accepted revision (`emulator-patches/psr0ee7.py`, behind a switch). Result, mirrored pairs in that scene:
   12.3 -> 17.2 fps (frames per 10 s: 125 119 124 126 122 114 134 and 125 120 122 128 without, 169 164 172 177 175
   162 184 and 171 164 172 179 174 163 184 with), guest operations 6,900-8,250 -> 5,000-5,650 per frame, over 1,000
-  refit windows of ~465 BVHs per run replaced with no fallback. Not yet done: a check that the native boxes equal
-  the guest passes' boxes for this build (same code fingerprints is strong evidence, not a proof).
+  refit windows of ~465 BVHs per run replaced with no fallback.
+- **Fast is not proof: a check found a real difference, and named it.** `emulator-patches/psrcheck.py`: every n-th
+  refit window runs the guest's own passes (not replaced), reads the BVHs back, runs the native refit on the same
+  state, reads them back again and compares dword by dword. First result: of ~300,000 dwords per check, exactly 30
+  per BVH differed, by 0.2-0.3 %, always the same places: 24 dwords of one node plus 6 in the header. That shape is
+  the four child boxes of the root node and the header's bounding box, and the size is extent / 256: the emulator's
+  native pass pads the root's child boxes by that margin for this library generation, while this build's own
+  bottom-level refit pass has no float arithmetic at all (min and max only), so it cannot pad. With the margin made
+  conditional (`emulator-patches/psrroot.py`): 0 of 589,506, 565,440 and 244,350 dwords differ. Same code
+  fingerprints had been strong evidence and still not the whole truth: the difference sat in the replacement, not
+  in the recognition. A compare that prints WHERE the differences are (offset modulo the record size) turns "30
+  differ" into a diagnosis in one run.
 - **What the skip still removes on top of that** (22.4 against 17.2 fps): the game's own vertex passes for those
   meshes (~720 direct dispatches), a handful of BVH builds and the top-level build per frame, and with them two
   STALLS of the command thread: passes of those builds load their buffer descriptors from a table that an earlier
