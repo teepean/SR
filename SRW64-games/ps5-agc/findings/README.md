@@ -30,6 +30,10 @@ Contents of this directory:
   static-scene "coherence" run (draws per window flat and equal) before anything that touches readbacks or ordering.
 - **A side-by-side self-check** for a pure optimisation: run the new path, then the old path on top, count
   differences over a whole run (fix 1: 0).
+- **A wrong-frame detector on a recorded walk** for anything that changes the ORDER of execution. Record the game
+  window at 60 fps over a scripted walk, measure the sharpness (Laplacian) of a fixed region per frame, flag frames
+  above 1.25x the running median, count events per walk. It found single wrong frames that frame rates, draw counts
+  per window and a look at single screenshots had all missed (section 6, priority queues).
 - **Stand-alone GPU tests** for hardware questions. Two guesses about the GPU ("it runs every dispatch one after
   another", "a second queue waits for the main one") were wrong in ways only a 300-line test showed.
 - A timeline profiler with Vulkan GPU workload tracing (Nsight Systems, no GPU metrics sampling) joined with the
@@ -214,6 +218,18 @@ go to the one readback queue (queue 0 of the family). Not measured there.
   nothing. Skipping the packer altogether is worth +0.8..1.0 fps, but that is the packer's own work.
 - **Lane pairs instead of the two-subgroup split** for 64-lane programs on 32-lane hardware: slower in 296 of 332
   programs (one warp runs twice the instructions). Barriers inside a program are not the cost.
+- **Running more async compute queues ahead of the main queue.** Our "priority path" lets the operations of chosen
+  async queues skip the parse / resolve rings and run before older main-queue operations; for the queue that feeds
+  the title's CPU-side culling this has been on for weeks. Adding two more queues (shadow resolve and reflection
+  maps; G-buffer clear, light culling, screen-space reflections, fog) gave +0.6 fps standing, nothing walking, and
+  single wrong frames while walking (surfaces shaded with another frame's data for one frame, seen by the user as
+  flickering buildings): 17-30 flagged frames per recorded walk in four walks with the two queues, 0 in five walks
+  without. Cause, counted: 45 % of the priority operations ran before the main-queue operation that writes the label
+  their own wait had passed on. The parser resolves waits ahead of execution from label writes that are parsed but
+  not yet executed, so "the wait passed" does not mean "the writer has run". Holding each priority operation until
+  that writer has executed removes every wrong frame and costs more than the two queues had gained (-0.7 fps
+  standing, -0.8 walking against the old setting). Reverted to the one queue. The A/B that had admitted the change
+  compared frame rates and draw counts per window; one wrong frame every few seconds passes both.
 - **A lower internal resolution** (through the title's own dynamic-resolution table, 1080p output): 900p saves
   0.4-0.6 ms per frame, 720p 1.7-1.8 ms. Only ~3 ms of the GPU time scale with the pixel count; compute dominates.
 - **Leaving out image barriers between dispatches that write the same image again**: 0.5 fps lower. The image
