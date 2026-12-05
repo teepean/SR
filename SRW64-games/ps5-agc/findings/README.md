@@ -48,9 +48,10 @@ Contents of this directory:
 | ONE dispatch of N workgroups | fully parallel |
 | cost of the stop itself for very short jobs | barrier ~0.8 us, copy or fill ~4 us, submit 9-11 us |
 
-So "a barrier / copy / submit between two compute jobs is a full stop" is true, but for small jobs the stop costs
-microseconds. In the title about half of ~2,300 dispatches per frame already sit in runs of 32 or more; all stops
-together are a few ms per frame. Moving uploads out of the way is not worth much (and see section 6).
+So "a barrier / copy / submit between two compute jobs is a full stop" is true, and the stop itself costs
+microseconds. What a stop really costs is the lost overlap: a job that stands alone between two stops takes its full
+latency, and a 64-thread dispatch of translated code is 20-40 us long (section 3a). In the title about half of ~2,300
+dispatches per frame sit in runs of 32 or more; the ones that do not are the expensive part.
 
 `rbbench`: a 4 KiB / 128 KiB copy to host-visible memory, vkQueueSubmit to fence, while the main queue runs compute
 batches.
@@ -80,6 +81,35 @@ already reached timeline semaphore value costs nothing.
   78 % of the time. So: per-operation cost matters in the draw phases, much less in compute chains.
 - Shader code translation is not a per-frame cost (it is cached on disk after first use). What is still done per
   draw is resource resolution: following the shader's resource pointers in guest memory and picking a variant.
+
+## 3a. Lone operations take half of the GPU time (found the day after, from the same capture)
+
+Read per command buffer (the capture has every pipeline bind and barrier call of the recording thread in order, and
+the GPU time of each command buffer):
+
+| | standing | walking |
+|---|---|---|
+| operations per frame | 3,401 | 4,231 |
+| runs without a barrier between operations | 577 | 630 |
+| runs of ONE operation | 429 | 454 |
+| GPU time per frame | 25.4 ms | 30.6 ms |
+| command buffers that are mostly lone operations | 12.9 ms, 23 us per operation | 13.6 ms, 26 us per operation |
+| command buffers that are mostly long runs | 3.1 ms, 2.2 us per operation | 4.9 ms, 2.8 us per operation |
+| fit: GPU time per lone operation / per operation inside a run of 8 or more | 27 us / 0.2-0.5 us | 34 us / 1.0-1.4 us |
+
+About 440 operations per frame run alone between two barriers and the command buffers made of them take about half
+of the GPU-busy time. A first reading of the stop costs alone (section 2) had called the serial stops a small matter;
+that was wrong. Which programs these are and which barriers cut them apart is not known yet. The title's own command
+stream has no sync between its particle dispatches (the largest group of small dispatches), so the stops may come
+from the emulator; candidates are image state transitions, upload copies and the barriers around readback service.
+An earlier test that dropped all layout-keeping image barriers changed nothing in fps (the frame may have been held
+by the command thread then), so whether this GPU time converts to frame time is open too. Method note: a timeline
+capture with API calls is enough for this table; no new run was needed.
+
+A lone warp runs one dependent instruction per ~2-5 ns, so the latency of a small dispatch is its executed path
+length. The emulator's SPIR-V for the title's small compute programs has 3.7-7 work instructions per guest instruction
+(after spirv-opt -O; masks, selects, bounds checks, and a two-warp exchange through workgroup memory for every
+cross-lane step), so shorter translated code is the second way to cut the same time.
 
 ## 4. Fix 1: the bindless texture table tracker re-checked 10x too much (`heapranges.py`)
 
@@ -170,6 +200,8 @@ write tracking, no readbacks) and a thinner command path.
 
 - Causal test of the GPU side (a fixed extra compute job per frame: does the frame grow by the same amount?) and
   of draw-phase time per operation kind.
+- Section 3a: name the lone operations and what cuts them apart (per-program counters at record time), then keep
+  them in one run.
 - The hand-over of each readback to the command thread costs ~0.1 ms, about 170 times per frame; cause unknown.
 - Memory shared in place (imported host memory) for everything except textures: how fast the GPU reads and writes
   it is the first thing to measure.
