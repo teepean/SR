@@ -177,7 +177,7 @@ go to the one readback queue (queue 0 of the family). Not measured there.
   (Xid 109) within seconds of walking. The check looked only for GPU writes to the upload's target range in the
   open command buffer, not for earlier jobs that read it; an earlier job then saw later bytes. Do not reorder CPU
   uploads against recorded GPU work without full read and write tracking; the gain was ~1 ms of GPU time anyway.
-- **Keeping a big block-compressed texture array instead of rebuilding it.** The title packs impostor textures on
+- **Keeping a big block-compressed texture array instead of rebuilding it.** The title packs the cube maps of its reflection probes (17 cubes of 6 faces) on
   the GPU by writing compressed blocks through small uncompressed views of single layers of one 9 MiB array; the
   texture cache freed the whole array on every such view and rebuilt it (once or twice per frame). Keeping it and
   refreshing only the stale layers works (10.7 -> 1.9 MiB refilled per frame, picture the same) and changes fps by
