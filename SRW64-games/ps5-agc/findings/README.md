@@ -6,7 +6,7 @@ titles and other emulators: the numbers are from one title and one machine, the 
 general.
 
 Setup: Ryzen 9 9950X, RTX 3090 (driver 620.85.02), Linux, 1080p. One test scene with a 10 s walk; "standing" and
-"walking" are its two phases (about 31 and 23-25 fps).
+"walking" are its two phases (about 31 and 23-25 fps). Section 9 is about a second, much heavier scene (12 fps).
 
 Contents of this directory:
 
@@ -17,6 +17,7 @@ Contents of this directory:
 | `gpu-bench/*.out` | their output on the RTX 3090 |
 | `emulator-patches/heapranges.py` | fix 1 below, as an idempotent patch script for the emulator tree |
 | `emulator-patches/rbfast.py` | fix 2 below (the script expects my counter patches in the tree; the change itself is three small edits, see below) |
+| `emulator-patches/psr0ee7.py` | section 9: a ray tracing library build recognised by its code, so the emulator's native BVH refit replaces its passes |
 
 ## 1. Method: what worked
 
@@ -275,7 +276,58 @@ The emulated frame (other game, heavier): ~2,300 dispatches, 1,300-1,950 draws, 
 buffers, 93 submits, 430-540 lone dispatches. So about 4x the dispatches, 6-9x the barrier calls and 8x the submits
 for a comparable number of draws: the native program keeps its small compute work in long uninterrupted runs.
 
-## 9. Open
+## 9. A heavy scene: 45 % of the frame was one library's bookkeeping
+
+A second test scene (a cutscene with a crowd) ran at 12 fps where the first one runs at 25-31, with almost the same
+number of draws (2,229 against 1,988 per frame). What differed, per frame: guest operations 8,253 against 4,807,
+compute dispatches 3,892 against 2,123, and 1,239 indirect dispatches with THREAD counts against 27.
+
+- **GPU time per operation, summed by debug marker**, named it in one run: one marker, "Build BVH", held ~2,750
+  dispatches and 31 ms of an ~90 ms serialized GPU timeline; on the command thread the same marker was 52 % of its
+  operation time. Sums by marker should come before anything else in a new scene: every dispatch in there is tiny
+  and none stands out in a list sorted by time per program.
+- **What it is:** the PS5 ray tracing library refitting ~480 bottom-level BVHs per frame (one per skinned mesh).
+  Per BVH four small passes: copy the dispatch arguments, refit the fan nodes (indirect, thread counts), recover the
+  boxes, refit the bottom level (indirect, thread counts). The game issues them pass by pass, 486 of each. On the
+  console this is cheap; here every one is a separate operation with its own bindings and barriers, and the two
+  indirect ones each need a one-group conversion pass (thread counts to group counts) with barriers around it.
+- **A skip test gives the ceiling:** with every operation under that marker dropped, 12.2 -> 22.4 fps (frame 82 ->
+  44.6 ms, guest operations 8,253 -> 4,012). In these runs the only consumers of the BVHs (two compute programs with
+  BVH intersection instructions) are not served by the emulator and "run empty" (every ray misses), so the picture
+  cannot change; that makes "skip while nothing reads the result" a legitimate switch, but not a fix.
+- **The emulator already had the fix, for other builds of the library.** It replaces the refit passes of a whole
+  window of BVHs by one batched native refit, for library builds it recognises: by registered shader names, or by
+  compiler revision plus a code fingerprint (a hash over the decoded instructions, registers left out). This title's
+  build has no names and a compiler revision in no table, so every pass ran emulated. Computing the fingerprints of
+  the 588 shader binaries in the executable with the emulator's own function (built stand-alone from its decoder
+  sources) showed that the refit passes are code-identical to a generation the emulator supports: the same four
+  fingerprints. The patch is one table (82 fingerprints: the five refit passes with their roles, the rest of the
+  known library passes as "other" so that an unexpected pass inside a refit window still stops the replacement) and
+  one accepted revision (`emulator-patches/psr0ee7.py`, behind a switch). Result, mirrored pairs in that scene:
+  12.3 -> 17.2 fps (frames per 10 s: 125 119 124 126 122 114 134 and 125 120 122 128 without, 169 164 172 177 175
+  162 184 and 171 164 172 179 174 163 184 with), guest operations 6,900-8,250 -> 5,000-5,650 per frame, over 1,000
+  refit windows of ~465 BVHs per run replaced with no fallback. Not yet done: a check that the native boxes equal
+  the guest passes' boxes for this build (same code fingerprints is strong evidence, not a proof).
+- **What the skip still removes on top of that** (22.4 against 17.2 fps): the game's own vertex passes for those
+  meshes (~720 direct dispatches), a handful of BVH builds and the top-level build per frame, and with them two
+  STALLS of the command thread: passes of those builds load their buffer descriptors from a table that an earlier
+  pass writes on the GPU, so the emulator has to read GPU-written memory back before it can bind anything, and that
+  read waits for everything queued in front of it. One such dispatch per frame cost 15.8 ms while the refit ring
+  was in front of it; with the ring gone the same reads cost about 5 ms per frame. A stall's price is set by the
+  work queued ahead of it, so removing serialized work pays twice.
+- **Do not key library recognition on the compiler revision alone:** here the engine's own built-in shaders (the
+  upscaler, fills, depth metadata passes) carry the same revision as the library; only 103 of the 588 binaries have
+  fingerprints that the emulator's library tables know.
+- **An instrumentation trap:** the indirect dispatch path with thread counts did not record which program it ran,
+  so the timeline and the per-program GPU times named each such dispatch by the PREVIOUS dispatch's program. The
+  36 us "recover boxes" rows were really the bottom-level refits, and for days the ring had looked like particle
+  bookkeeping. A per-operation table is only as good as the weakest path that feeds it; the pass order in a
+  timeline (each "indirect X" directly behind a run of "direct X", in equal numbers) gave it away.
+- Things tried on the same passes earlier, when they were taken for particle work: merging two of the four barriers
+  around the indirect dispatches (+1.3 %), a leaner barrier before the conversion pass (+3 %, and +0.3 fps on the
+  second try): small, because the cost is the NUMBER of serialized operations, not the barriers between them.
+
+## 10. Open
 
 - Draw-phase time per operation kind (the GPU-side causal test is done: section 3b).
 - Section 3a: name the lone operations and what cuts them apart (per-program counters at record time), then keep
