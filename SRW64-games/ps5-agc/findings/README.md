@@ -1,0 +1,165 @@
+# Findings: a recompiled PS5 title on a Vulkan back end (Linux, NVIDIA), December 2026
+
+Notes from several days of measuring where a frame goes when a PS5 title (recompiled with SRW64) renders through
+a Kyty-based emulator back end (an AnyKyty fork) on a discrete NVIDIA card. Written to be reusable for other
+titles and other emulators: the numbers are from one title and one machine, the methods and the hardware facts are
+general.
+
+Setup: Ryzen 9 9950X, RTX 3090 (driver 620.85.02), Linux, 1080p. One test scene with a 10 s walk; "standing" and
+"walking" are its two phases (about 31 and 23-25 fps).
+
+Contents of this directory:
+
+| Path | What |
+|---|---|
+| `gpu-bench/dispbench.c` | stand-alone Vulkan test: how the GPU runs many small compute dispatches |
+| `gpu-bench/rbbench.c` | stand-alone Vulkan test: latency of a small readback copy on a second queue under load |
+| `gpu-bench/*.out` | their output on the RTX 3090 |
+| `emulator-patches/heapranges.py` | fix 1 below, as an idempotent patch script for the emulator tree |
+| `emulator-patches/rbfast.py` | fix 2 below (the script expects my counter patches in the tree; the change itself is three small edits, see below) |
+
+## 1. Method: what worked
+
+- **Inject delay before building anything.** A switch that adds N ns to every executed operation of one kind (draws,
+  dispatches, callbacks) or to every game-thread readback gives the slope "ms of frame per ms injected" for that
+  stage. A stage with slope near 0 is not on the frame's critical path, however much time it burns. This killed a
+  readback worker design (game-thread readbacks: +10 ms per frame injected, no fps change) before it was written.
+- **Counters before fixes.** For every guess, first a counter that could refute it. Five of my seven guesses in one
+  night were wrong; four of them were stopped by a counter run instead of an fps series.
+- **Mirrored A/B** (A B B A, or N R R N), same scene, draw counts per window compared before any fps is believed. A
+  static-scene "coherence" run (draws per window flat and equal) before anything that touches readbacks or ordering.
+- **A side-by-side self-check** for a pure optimisation: run the new path, then the old path on top, count
+  differences over a whole run (fix 1: 0).
+- **Stand-alone GPU tests** for hardware questions. Two guesses about the GPU ("it runs every dispatch one after
+  another", "a second queue waits for the main one") were wrong in ways only a 300-line test showed.
+- A timeline profiler with Vulkan GPU workload tracing (Nsight Systems, no GPU metrics sampling) joined with the
+  emulator's own per-operation timeline gives "what was the command thread doing while the GPU was idle".
+
+## 2. How the GPU schedules our kind of work (stand-alone, RTX 3090)
+
+`dispbench`: one workgroup of 64 threads runs a dependent loop (0.375 ms); N such dispatches in one command buffer.
+
+| Pattern | Result |
+|---|---|
+| N dispatches back to back, no barrier | overlap 32 wide: flat up to N = 32, then N / 32. Also across 8 alternating pipelines |
+| a pipeline barrier between dispatches | fully serial |
+| one dispatch per vkQueueSubmit | fully serial, + 11 us per submit |
+| a 64-byte vkCmdCopyBuffer or vkCmdFillBuffer between dispatches | fully serial, with or without a barrier |
+| ONE dispatch of N workgroups | fully parallel |
+| cost of the stop itself for very short jobs | barrier ~0.8 us, copy or fill ~4 us, submit 9-11 us |
+
+So "a barrier / copy / submit between two compute jobs is a full stop" is true, but for small jobs the stop costs
+microseconds. In the title about half of ~2,300 dispatches per frame already sit in runs of 32 or more; all stops
+together are a few ms per frame. Moving uploads out of the way is not worth much (and see section 6).
+
+`rbbench`: a 4 KiB / 128 KiB copy to host-visible memory, vkQueueSubmit to fence, while the main queue runs compute
+batches.
+
+| Main queue load | Copy on the transfer-only family | Copy on a second queue of the main family |
+|---|---|---|
+| idle | 8 / 13 us | 10-35 us |
+| 64 short dispatches per batch | 8 / 13 us | 718 us (main queue -6 %) |
+| 8 dispatches of 0.4 ms | 8 / 13 us | 720-734 us (-7 %) |
+| 2 dispatches of 2 ms | 8-9 / 13-14 us | 2,090 us (-5 %) |
+| 1 dispatch of 8 ms | 8-9 / 13-14 us | 5,540 us, max 13 ms (-2 %) |
+
+A copy on the transfer-only queue family never waits for the main queue. A second queue of the graphics family
+waits for the main queue's running dispatch and slows it down. Readbacks belong on the transfer family. A wait on an
+already reached timeline semaphore value costs nothing.
+
+## 3. Where the frame goes
+
+- The frame is a latency loop, not a throughput problem: the title submits, waits for GPU-written results on the
+  CPU (about 170 readbacks of GPU-written memory per frame, on several threads), then submits more. While walking
+  the GPU is idle ~25 % of the time and the main thread is blocked ~20 ms of a ~40 ms frame.
+- What the title reads back every frame is its own occlusion test: a small depth grid and a bit grid made on the
+  GPU and tested on the CPU. Those waits end when the GPU has caught up; they are real, not emulator waste.
+- Time saved on the emulator's command ("execute") thread converts very unevenly: 2.3 ms saved in indirect draws
+  made the frame 3.3 ms shorter (those draws sat where the GPU was starving); 5 ms saved in a compute chain made it
+  0.65 ms shorter (the GPU had backlog there). In GPU-idle gaps over 0.5 ms the command thread was inside draws
+  78 % of the time. So: per-operation cost matters in the draw phases, much less in compute chains.
+- Shader code translation is not a per-frame cost (it is cached on disk after first use). What is still done per
+  draw is resource resolution: following the shader's resource pointers in guest memory and picking a variant.
+
+## 4. Fix 1: the bindless texture table tracker re-checked 10x too much (`heapranges.py`)
+
+The emulator mirrors the title's texture descriptor tables ("image heap"). On a change it recorded the first and
+last changed word and every view re-probed every slot in between. Standing: ~31,000 words re-probed for ~24,000
+changed. Walking: ~270,000 for ~27,000, because a few changes far apart span the whole table. The fix keeps the
+runs of changed words (joined when closer than 16 words, at most 256 runs per view, else the old hull) and probes
+only those. `KYTY_HEAP_CHANGED_RANGES=log` counts, `=check` runs both ways and counts differences (0 over a run),
+`=1` uses it.
+
+Result: tracker work per walking frame 3.37 -> 1.02 ms, walking 23.3 -> 25.3 fps, standing unchanged.
+
+General lesson: look for "first..last" dirty tracking over sparse changes. It is cheap to write, exact, and
+pathological exactly when the camera moves.
+
+## 5. Fix 2: head-of-line blocking in the readback queue (`rbfast.py`)
+
+While walking the command thread stopped ~8 times per frame for 0.5-0.7 ms to fetch GPU-written table data that
+the GPU had already finished (0.07 ms when standing). Counters ruled out, one after another: read-ahead, the number
+of copy regions, waits for device-address writers, the emulator's deferred-operation queue, the driver call
+(3.5 us). `rbbench` then showed the queue kind is fast under any load. The cause: every readback copy, also the
+game threads', is submitted to queue 0 of the transfer family, and a game-thread read is admitted when its data is
+only submitted, not finished; its submit waits on a timeline semaphore value, and one VkQueue is one FIFO, so every
+later copy waits behind it.
+
+The transfer family has two queues on this card. The change: ask for both queues at device creation, and submit
+the command thread's own synchronous reads to the second one. Each copy still waits for its own data.
+
+Result: the command thread's fetch time while walking -90 %, its resource resolution per walking frame 9.7 -> 4.7
+ms, walking +0.4 fps (the stalls sat where the GPU was behind anyway). Putting the game threads' already-finished
+reads on the second queue too gave +0.5 walking but -1.2 fps in the first seconds after loading, not explained;
+not used.
+
+Both fixes together against the setup before: walking 23.65 -> 25.40 fps (+7.4 %, 4 + 4 mirrored runs), standing
+equal.
+
+## 6. Did not help, or hurt
+
+- **Moving buffer uploads to the front of their command buffer** (so they stop interrupting the GPU): GPU hang
+  (Xid 109) within seconds of walking. The check looked only for GPU writes to the upload's target range in the
+  open command buffer, not for earlier jobs that read it; an earlier job then saw later bytes. Do not reorder CPU
+  uploads against recorded GPU work without full read and write tracking; the gain was ~1 ms of GPU time anyway.
+- **Keeping a big block-compressed texture array instead of rebuilding it.** The title packs impostor textures on
+  the GPU by writing compressed blocks through small uncompressed views of single layers of one 9 MiB array; the
+  texture cache freed the whole array on every such view and rebuilt it (once or twice per frame). Keeping it and
+  refreshing only the stale layers works (10.7 -> 1.9 MiB refilled per frame, picture the same) and changes fps by
+  nothing. Skipping the packer altogether is worth +0.8..1.0 fps, but that is the packer's own work.
+- **Lane pairs instead of the two-subgroup split** for 64-lane programs on 32-lane hardware: slower in 296 of 332
+  programs (one warp runs twice the instructions). Barriers inside a program are not the cost.
+- Replaying false-sharing reads on the CPU copy (a served read leaves the page protected, the next read faults
+  again), a readback worker thread, spinning instead of sleeping on either side of the hand-over, a later start
+  for the texture collector: all flat.
+
+## 7. Lowering 64-lane programs to 32-lane hardware: two traps
+
+- **A hidden group barrier.** A 64-thread workgroup is one wave64 on the console, so the compiler drops
+  `s_barrier`; a program that stores to a buffer, waits with `s_waitcnt_vscnt null, 0` and then loads what other
+  lanes stored relies on the whole wave having stored. Split into two 32-lane subgroups this needs a workgroup
+  barrier (AcquireRelease on buffer and image memory), not a subgroup barrier and never lane-local treatment. Symptom
+  in the title: a merge sort of blended particles with duplicated and lost entries (blotchy fog).
+- **A compare whose destination mask register is also a source** (`v_cmp_eq_u32 s[10:11], s10, v49`): the
+  hardware reads all lanes' sources before writing the mask. Lowered half by half, the second half must not see
+  the first half's result.
+
+## 8. "Convert the shaders once" - what that can and cannot give
+
+| Level | What | Gives |
+|---|---|---|
+| 1 | read all shaders from the title's packs and convert before play | no first-use hitches; no fps |
+| 2 | one generic module per shader instead of variants | removes the variant choice; costs GPU time |
+| 3 | converted shaders follow the title's own resource pointers on the GPU (page table for buffers, a GPU-side texture table) | removes per-draw resolution; needs shared memory instead of two copies kept in step |
+
+Measured against level 3's promise: halving the command thread's resolution work moved fps by +0.4, because
+resolution was not what held the frame. Level 3 pays only together with memory shared in place (no uploads, no
+write tracking, no readbacks) and a thinner command path.
+
+## 9. Open
+
+- Causal test of the GPU side (a fixed extra compute job per frame: does the frame grow by the same amount?) and
+  of draw-phase time per operation kind.
+- The hand-over of each readback to the command thread costs ~0.1 ms, about 170 times per frame; cause unknown.
+- Memory shared in place (imported host memory) for everything except textures: how fast the GPU reads and writes
+  it is the first thing to measure.

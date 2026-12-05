@@ -1,0 +1,24 @@
+device: NVIDIA GeForce RTX 3090, queue family 0, timestamp period 1.000 ns, loop iterations 20000
+one dispatch of one group: GPU 0.375 ms (CPU submit->fence 0.396 ms)
+
+N                 seq      barrier       groups        pipes      submits         copy     copy+bar         fill   (GPU ms for the whole work; in brackets: divided by N * one dispatch)
+1          0.375[1.00]   0.375[1.00]   0.375[1.00]   0.375[1.00]   0.385[1.03]   0.375[1.00]   0.375[1.00]   0.375[1.00]
+2          0.375[0.50]   0.748[1.00]   0.375[0.50]   0.375[0.50]   0.766[1.02]   0.751[1.00]   0.751[1.00]   0.751[1.00]
+4          0.375[0.25]   1.392[0.93]   0.348[0.23]   0.348[0.23]   1.422[0.95]   1.396[0.93]   1.398[0.93]   1.396[0.93]
+8          0.349[0.12]   2.778[0.93]   0.348[0.12]   0.349[0.12]   2.843[0.95]   2.793[0.93]   2.797[0.93]   2.792[0.93]
+16         0.350[0.06]   5.556[0.93]   0.348[0.06]   0.350[0.06]   5.683[0.95]   5.589[0.93]   5.596[0.93]   5.587[0.93]
+32         0.352[0.03]  11.111[0.93]   0.348[0.03]   0.352[0.03]  11.361[0.95]  11.182[0.93]  11.201[0.93]  11.178[0.93]
+64         0.705[0.03]  22.222[0.93]   0.349[0.01]   0.703[0.03]  22.716[0.95]  22.402[0.93]  22.415[0.93]  22.391[0.93]
+128        1.433[0.03]  44.820[0.93]   0.349[0.01]   1.412[0.03]  45.958[0.96]  44.831[0.93]  44.656[0.93]  44.776[0.93]
+256        2.814[0.03]  88.885[0.93]   0.386[0.00]   2.814[0.03]  92.017[0.96]  89.658[0.93]  89.712[0.94]  89.635[0.93]
+512        5.280[0.03] 177.770[0.93]   0.644[0.00]   5.280[0.03] 182.568[0.95] 179.393[0.93] 179.484[0.94] 179.326[0.93]
+
+short program (2 loop steps): GPU ms per dispatch
+  seq      0.17 us per dispatch (512 dispatches 0.088 ms, CPU 0.114 ms)
+  barrier  0.99 us per dispatch (512 dispatches 0.508 ms, CPU 0.539 ms)
+  pipes    0.19 us per dispatch (512 dispatches 0.098 ms, CPU 0.117 ms)
+  submits  9.07 us per dispatch (512 dispatches 4.645 ms, CPU 4.686 ms)
+  copy     4.09 us per dispatch (512 dispatches 2.092 ms, CPU 2.131 ms)
+  copy+bar 4.35 us per dispatch (512 dispatches 2.225 ms, CPU 2.271 ms)
+  fill     3.95 us per dispatch (512 dispatches 2.023 ms, CPU 2.070 ms)
+  groups   0.01 us per group (one dispatch of 512 groups 0.003 ms)

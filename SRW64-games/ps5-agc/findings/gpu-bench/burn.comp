@@ -1,0 +1,17 @@
+#version 450
+// dispbench: one workgroup of 64 threads runs a dependent loop of `iters` steps (a lone-warp latency chain, like a
+// small emulated wave64 program) and writes one word per thread to its own slot of the output buffer.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uint data[]; } outb;
+layout(push_constant) uniform Push { uint iters; uint base; uint salt; } pc;
+void main() {
+    uint x = gl_GlobalInvocationID.x * 2654435761u + pc.salt;
+    float f = float(x & 1023u) * 0.001 + 1.0;
+    for (uint i = 0u; i < pc.iters; i++) {
+        x = x * 1664525u + 1013904223u;
+        x ^= x >> 13;
+        f = f * 1.0001 + float(x & 7u) * 0.0001;
+        if ((x & 0x3fu) == 0u) f = sqrt(f + 1.0);
+    }
+    outb.data[pc.base + gl_GlobalInvocationID.x] = x ^ floatBitsToUint(f);
+}

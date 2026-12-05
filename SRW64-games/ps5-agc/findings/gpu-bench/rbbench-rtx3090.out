@@ -1,0 +1,66 @@
+device: NVIDIA GeForce RTX 3090; main family 0 (16 queues, flags 0xf); transfer-only family 1 (2 queues, flags 0xc)
+
+main queue: idle main queue
+  probe on transfer-only family             no semaphore wait              4096 B: median     8.1 us, mean     9.6, p90    10.1, max    404.5
+  probe on transfer-only family             no semaphore wait            131072 B: median    13.4 us, mean    15.3, p90    14.8, max    733.0
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     8.5 us, mean    13.0, p90    10.0, max   1801.6
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    13.4 us, mean    13.5, p90    15.0, max     21.4
+  probe on second queue of the main family  no semaphore wait              4096 B: median     9.7 us, mean    11.1, p90    12.1, max    115.4
+  probe on second queue of the main family  no semaphore wait            131072 B: median    18.5 us, mean    21.4, p90    25.1, max    365.8
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median    15.9 us, mean    24.8, p90    17.8, max   1871.5
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median    35.3 us, mean    47.2, p90    37.7, max   1446.9
+
+main queue: batches of 64 short dispatches (~0.04 ms each)
+  main queue alone: 705561 dispatches per second (0.091 ms per batch)
+  probe on transfer-only family             no semaphore wait              4096 B: median     7.9 us, mean     8.6, p90     9.9, max     24.9; main queue 714276 dispatches/s (+1.2 %)
+  probe on transfer-only family             no semaphore wait            131072 B: median    12.6 us, mean    18.0, p90    14.7, max   1920.2; main queue 713159 dispatches/s (+1.1 %)
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     8.6 us, mean    13.9, p90    10.9, max   1853.9; main queue 715996 dispatches/s (+1.5 %)
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    13.6 us, mean    14.4, p90    15.8, max     62.4; main queue 713834 dispatches/s (+1.2 %)
+  probe on second queue of the main family  no semaphore wait              4096 B: median   718.0 us, mean   707.6, p90  1015.9, max   1174.3; main queue 663679 dispatches/s (-5.9 %)
+  probe on second queue of the main family  no semaphore wait            131072 B: median   723.2 us, mean   713.4, p90  1020.8, max   1807.1; main queue 660772 dispatches/s (-6.3 %)
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median   716.8 us, mean   707.6, p90  1018.1, max   1786.4; main queue 663974 dispatches/s (-5.9 %)
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median   721.3 us, mean   714.3, p90  1021.6, max   1179.6; main queue 662060 dispatches/s (-6.2 %)
+
+main queue: batches of 8 dispatches of ~0.4 ms
+  main queue alone: 22582 dispatches per second (0.354 ms per batch)
+  probe on transfer-only family             no semaphore wait              4096 B: median     7.6 us, mean    12.6, p90     9.7, max   1785.5; main queue 22572 dispatches/s (-0.0 %)
+  probe on transfer-only family             no semaphore wait            131072 B: median    12.5 us, mean    13.0, p90    14.4, max     21.4; main queue 22573 dispatches/s (-0.0 %)
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     8.5 us, mean    13.6, p90    10.9, max   1842.1; main queue 22590 dispatches/s (+0.0 %)
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    13.7 us, mean    18.5, p90    15.6, max   1784.3; main queue 22551 dispatches/s (-0.1 %)
+  probe on second queue of the main family  no semaphore wait              4096 B: median   719.3 us, mean   724.0, p90  1016.9, max   1668.9; main queue 20965 dispatches/s (-7.2 %)
+  probe on second queue of the main family  no semaphore wait            131072 B: median   728.3 us, mean   723.1, p90  1021.0, max   1103.8; main queue 20915 dispatches/s (-7.4 %)
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median   728.6 us, mean   734.3, p90  1028.7, max   1834.2; main queue 20973 dispatches/s (-7.1 %)
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median   734.1 us, mean   733.9, p90  1033.3, max   1668.4; main queue 20926 dispatches/s (-7.3 %)
+
+main queue: batches of 2 dispatches of ~2 ms
+  main queue alone: 1158 dispatches per second (1.727 ms per batch)
+  probe on transfer-only family             no semaphore wait              4096 B: median     8.1 us, mean     8.4, p90     9.7, max     19.5; main queue 1157 dispatches/s (-0.1 %)
+  probe on transfer-only family             no semaphore wait            131072 B: median    12.8 us, mean    17.8, p90    14.8, max   1816.0; main queue 1156 dispatches/s (-0.1 %)
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     9.2 us, mean     9.4, p90    11.0, max     17.0; main queue 1150 dispatches/s (-0.7 %)
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    14.0 us, mean    18.9, p90    16.1, max   1807.2; main queue 1148 dispatches/s (-0.8 %)
+  probe on second queue of the main family  no semaphore wait              4096 B: median  2089.2 us, mean  2089.8, p90  2388.6, max   2539.7; main queue 1096 dispatches/s (-5.3 %)
+  probe on second queue of the main family  no semaphore wait            131072 B: median  2094.5 us, mean  2099.0, p90  2394.1, max   2665.6; main queue 1095 dispatches/s (-5.4 %)
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median  2089.4 us, mean  2089.1, p90  2389.3, max   2429.7; main queue 1097 dispatches/s (-5.3 %)
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median  2094.7 us, mean  2094.2, p90  2394.8, max   2600.6; main queue 1095 dispatches/s (-5.4 %)
+
+main queue: batches of 1 dispatch of ~8 ms
+  main queue alone: 144 dispatches per second (6.945 ms per batch)
+  probe on transfer-only family             no semaphore wait              4096 B: median     7.9 us, mean     8.4, p90     9.8, max     20.5; main queue 145 dispatches/s (+0.9 %)
+  probe on transfer-only family             no semaphore wait            131072 B: median    13.2 us, mean    17.9, p90    14.7, max   1805.0; main queue 143 dispatches/s (-0.8 %)
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     9.2 us, mean    13.9, p90    11.1, max   1781.6; main queue 145 dispatches/s (+0.6 %)
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    13.9 us, mean    14.4, p90    16.4, max     23.3; main queue 143 dispatches/s (-0.5 %)
+  probe on second queue of the main family  no semaphore wait              4096 B: median  5541.8 us, mean  5620.0, p90  5842.4, max  13141.2; main queue 141 dispatches/s (-2.2 %)
+  probe on second queue of the main family  no semaphore wait            131072 B: median  5547.7 us, mean  5659.3, p90  5846.9, max  12959.5; main queue 141 dispatches/s (-2.3 %)
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median  5543.1 us, mean  5619.5, p90  5843.2, max  13156.8; main queue 141 dispatches/s (-2.2 %)
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median  5548.5 us, mean  5659.8, p90  5847.9, max  12961.3; main queue 141 dispatches/s (-2.3 %)
+
+main queue: batches of 1 wide dispatch (4096 groups, ~0.4 ms steps)
+  main queue alone: 266 dispatches per second (3.760 ms per batch)
+  probe on transfer-only family             no semaphore wait              4096 B: median     8.4 us, mean    13.0, p90     9.9, max   1793.6; main queue 268 dispatches/s (+0.6 %)
+  probe on transfer-only family             no semaphore wait            131072 B: median    13.1 us, mean    13.5, p90    15.1, max     20.6; main queue 266 dispatches/s (-0.0 %)
+  probe on transfer-only family             waits a reached timeline value   4096 B: median     9.4 us, mean    14.4, p90    11.3, max   1888.6; main queue 266 dispatches/s (-0.1 %)
+  probe on transfer-only family             waits a reached timeline value 131072 B: median    14.4 us, mean    19.2, p90    16.8, max   1787.3; main queue 268 dispatches/s (+0.8 %)
+  probe on second queue of the main family  no semaphore wait              4096 B: median  1583.9 us, mean  1453.0, p90  1971.3, max   3285.9; main queue 249 dispatches/s (-6.4 %)
+  probe on second queue of the main family  no semaphore wait            131072 B: median  1601.3 us, mean  1467.7, p90  1987.1, max   3034.0; main queue 248 dispatches/s (-6.7 %)
+  probe on second queue of the main family  waits a reached timeline value   4096 B: median  1593.2 us, mean  1467.3, p90  1978.1, max   2870.0; main queue 249 dispatches/s (-6.4 %)
+  probe on second queue of the main family  waits a reached timeline value 131072 B: median  1601.1 us, mean  1473.7, p90  1984.3, max   2989.8; main queue 249 dispatches/s (-6.5 %)

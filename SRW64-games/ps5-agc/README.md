@@ -14,6 +14,7 @@ Addresses in all files are PS5 addresses (the converted executable adds 0x400000
 | `hooks` | `libsrhooks.so`: game-side hooks linked into the SRW64 build, plus the SCI files (`instruction_replacements.sci`, `global_aliases.sci`, `extern.inc`) that redirect game functions to it. |
 | `guestlib` | `build.sh`: recompiles a converted guest library of the game (e.g. its own `libc.prx`) with SRW64 into a native shared library. |
 | `tools` | Analysis scripts for the converted executable and the interposer's logs. |
+| `findings` | Measured notes on where a frame goes on a Vulkan back end with a discrete NVIDIA card: method (delay injection, counters, mirrored A/B), two stand-alone GPU tests (`gpu-bench`), two emulator-side fixes as patch scripts (`emulator-patches`), and what did not help. See [findings/README.md](findings/README.md). |
 
 ## Interposer (libysr)
 
