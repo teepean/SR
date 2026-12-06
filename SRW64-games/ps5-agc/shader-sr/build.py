@@ -29,10 +29,20 @@ def run(cmd, **kw):
 
 def compile_spirv(comp, raw, opt, out):
     run(['glslc', '--target-env=vulkan1.3', '-O0', '-o', raw, comp])
+    # Before the optimiser: the instruction rewrites GLSL cannot express (NClamp, NMin, NMax), and the
+    # SignedZeroInfNanPreserve capability and mode (spvfloat.py). The guest computes with infinities and NaNs on
+    # purpose, and with the capability present spirv-opt folds no float arithmetic: without it `(x * c1) * c2` became
+    # `x * (c1 * c2)`, one unit in the last place off (DESIGN.md, "What the first whole-set compare ... found").
+    run([sys.executable, os.path.join(HERE, 'nocontract.py'), raw, raw, '--prepare'])
+    run([sys.executable, os.path.join(HERE, 'spvfloat.py'), raw, raw])
     run(['spirv-opt', '-O', '--compact-ids', '--max-id-bound=268435455', raw, '-o', opt])
-    # RDNA rounds a multiply and an add separately: no FMA contraction by the driver
+    # After it: a texel offset that turned out constant as the ConstOffset operand (spvconstoffset.py),
+    # NoContraction as the emulator's modules carry it (adds and subtracts of a product, Fma; no plain
+    # multiply), and the capabilities a folded 8- / 16-bit constant needs
+    run([sys.executable, os.path.join(HERE, 'spvconstoffset.py'), opt, opt])
     run([sys.executable, os.path.join(HERE, 'nocontract.py'), opt, out])
-    run(['spirv-val', '--target-env', 'vulkan1.3', out])
+    run([sys.executable, os.path.join(HERE, 'spvfloat.py'), out, out])
+    run(['spirv-val', '--target-env', 'vulkan1.3', '--allow-offset-texture-operand', out])
 
 
 def main():

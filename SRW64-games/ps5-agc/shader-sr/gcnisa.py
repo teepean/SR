@@ -41,6 +41,8 @@ class Operand:
         if t.startswith('-') and not re.match(r'^-\d', t) and not re.match(r'^-0x', t) and t not in INLINE_FLOATS:
             self.neg = True
             t = t[1:]
+        if t.startswith('lit(') and t.endswith(')'):
+            t = t[4:-1]               # a literal printed with its width forced: the 32-bit literal dword
         if t.startswith('|') and t.endswith('|'):
             self.abs = True
             t = t[1:-1]
@@ -200,7 +202,8 @@ NO_OPERANDS = ('s_waitcnt', 's_inst_prefetch', 's_nop', 's_endpgm', 's_barrier',
 
 
 def is_modifier(word):
-    return (':' in word and not word.startswith(('s[', 'v[')) and not re.match(r'^[sv]\[', word)) or word in (
+    core = re.sub(r'^(?:neg\(|abs\(|-\||-|\|)+', '', word)       # -v[1:2], |v[1:2]|, neg(v[1:2]): a register pair
+    return (':' in word and not core.startswith(('s[', 'v['))) or word in (
         'glc', 'slc', 'dlc', 'idxen', 'offen', 'clamp', 'gds', 'lds', 'tfe', 'bound_ctrl:0', 'bound_ctrl:1',
         'row_mirror', 'row_half_mirror')
 

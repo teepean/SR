@@ -16,6 +16,8 @@ import re
 
 CLASS_SAMPLED, CLASS_STORAGE = 1, 2
 NUMERIC_FLOAT, NUMERIC_UINT, NUMERIC_SINT = 1, 2, 3
+# .res srgb: Kyty's srgb_decode (Prospero::BufferFormat k8Srgb / k8_8Srgb, the formats Vulkan has optional sRGB views of)
+SRGB_R8, SRGB_R8G8 = 128, 129
 # Kyty's Decoder::ImageDimension
 DIM_1D, DIM_1D_ARRAY, DIM_2D, DIM_3D, DIM_2D_ARRAY, DIM_2D_MSAA, DIM_2D_MSAA_ARRAY = 1, 2, 3, 4, 5, 6, 7
 # as Kyty declares them (spirvEmitterInternal.h ImageDimensions): 1D images are 2D views of one row
@@ -35,6 +37,41 @@ GUEST_DIM = {
 
 class Unsupported(Exception):
     pass
+
+
+def relax_offsets(v):
+    """a value number with the register parts of load offsets left out (('reg', number, imm) -> ('reg', '*', imm))"""
+    if isinstance(v, tuple):
+        if len(v) == 3 and v[0] == 'reg' and isinstance(v[2], int):
+            return ('reg', '*', v[2])
+        return tuple(relax_offsets(x) for x in v)
+    return v
+
+
+def constant_dwords(inst):
+    """the dwords a scalar instruction writes when they are constants (s_mov_b32 / s_movk_i32 / s_mov_b64 / s_bfm_b32
+    of immediates), else None. A 64-bit move of a 32-bit literal with bit 31 set has an unknown high dword (zero- or
+    sign-extension) and is left out."""
+    ops = inst.ops
+    if len(ops) < 2 or any(o.kind != 'const' for o in ops[1:]):
+        return None
+    vals = [o.value for o in ops[1:]]
+    if inst.base == 's_mov_b32' and len(vals) == 1:
+        return [vals[0] & 0xffffffff]
+    if inst.base == 's_movk_i32' and len(vals) == 1:
+        v = vals[0] & 0xffff
+        return [(v - 0x10000 if v & 0x8000 else v) & 0xffffffff]
+    if inst.base == 's_mov_b64' and len(vals) == 1:
+        v = vals[0]
+        if v < 0 or v >= 1 << 32:
+            v &= (1 << 64) - 1
+            return [v & 0xffffffff, v >> 32]
+        if v & 0x80000000:
+            return None
+        return [v, 0]
+    if inst.base == 's_bfm_b32' and len(vals) == 2:
+        return [(((1 << (vals[0] & 31)) - 1) << (vals[1] & 31)) & 0xffffffff]
+    return None
 
 
 def load_resources(path):
@@ -117,8 +154,13 @@ class ImageMap:
         """heap_ok: images from Kyty's image heap are supported (the translation gets the heap table bases): the
         instruction's T# address (captured at its s_load, heap_loads) - the table base indexes the view's slots"""
         self.res = res
+        self.shadow = False   # depth-compare sampling (gcn2glsl): the samplers get a samplerShadow alias
         self.heap = {}           # instruction offset -> heap lookup (root, mapping offset, kind images, load pc)
         self.heap_loads = set()  # s_load offsets whose address the heap lookups need
+        # the emulator-interface compute mode (set by the translator): every kind of a heap table is read, with the
+        # sampler variant of its numeric class, and the flattened block is the prelude's
+        self.kyty_compute = False
+        self.sampler_variants = {}   # heap sampling instruction -> the samplers of its S# (the emulator's variants)
         # value numbers of the scalar registers (program order): user data, loads (pointer value numbers + offset),
         # copies; any other write is a value of its own. Kyty merges image uses by the source of the descriptor dwords,
         # which these numbers follow: a descriptor loaded again from the same place has the same numbers
@@ -153,6 +195,11 @@ class ImageMap:
             elif i.base in ('s_mov_b32', 's_mov_b64') and i.ops[0].kind == 'reg' and i.ops[1].kind == 'reg':
                 for k in range(i.ops[0].count):
                     new[i.ops[0].first + k] = vn.get(i.ops[1].first + k, ('undef', i.ops[1].first + k))
+            elif i.ops and i.ops[0].kind == 'reg' and constant_dwords(i) is not None:
+                # a descriptor built from constants (e.g. a sampler: s_movk_i32 / s_bfm_b32 / s_mov_b64 literals):
+                # Kyty lowers its dwords to immediates and merges equal ones, so equal constants are one source
+                for k, v in enumerate(constant_dwords(i)):
+                    new[i.ops[0].first + k] = ('const', v)
             for r in defs:
                 vn[r] = new.get(r, ('def', i.off, r))
                 if i.base.startswith(('s_load_dword', 's_buffer_load_dword')) and i.ops and i.ops[0].kind == 'reg':
@@ -189,12 +236,31 @@ class ImageMap:
                     smp['index'], smp['pc']))
             sampler_anchors[skey[a.off]].append(smp)
         self.map = {}
+        relaxed = None
         for off, i in by_pc.items():
             cands = anchors.get(self.image_key(i, tkey), [])
+            if not cands:
+                # a T# a buffer load fetched at a register offset (a record index computed by the program): Kyty
+                # merges the uses by the buffer and the field offset whatever the index, so match without the index
+                if relaxed is None:
+                    relaxed = collections.defaultdict(list)
+                    for key, imgs in anchors.items():
+                        relaxed[relax_offsets(key)] += imgs
+                cands = relaxed.get(relax_offsets(self.image_key(i, tkey)), [])
             fam = family(i.base)
             want = family_class.get(fam, CLASS_SAMPLED if fam == 'sample' else CLASS_STORAGE)
             cands = [c for c in cands if c['class'] == want] if len(cands) > 1 else cands
+            if len(cands) > 1 and tload.get(off) is not None:
+                # Kyty keeps a descriptor loaded again by another s_load as another image (no merge across those
+                # loads): the image whose first use took its T# from the same s_load
+                same = [c for c in cands if tload.get(c['pc']) == tload[off]]
+                cands = same or cands
             if len(cands) != 1:
+                if __import__('os').environ.get('SHADER_SR_IMAGE_DEBUG'):
+                    # the instruction's descriptor key next to the anchors' (the first use of each Kyty image)
+                    print('image key of %s:\n  %s' % (i, self.image_key(i, tkey)))
+                    for key, imgs in anchors.items():
+                        print('  anchor %s: %s' % ([x['index'] for x in imgs], key))
                 raise Unsupported('%s: %d matching images' % (i, len(cands)))
             smp = None
             if fam == 'sample':
@@ -210,6 +276,7 @@ class ImageMap:
             self.map[off] = (cands[0], smp)
             if cands[0].get('heap'):
                 self.heap[off] = self.heap_lookup(i, cands[0], tload.get(off))
+                self.sampler_variants[off] = list(sampler_anchors.get(skey[off], [])) if fam == 'sample' else []
 
     def heap_lookup(self, inst, img, load_pc):
         """a heap image: Kyty's view of the root's table (spirvEmitterMemoryHelpers.cpp EmitImageHeapEntry): the
@@ -226,7 +293,7 @@ class ImageMap:
             raise Unsupported('%s: heap root %s (rank %d)' % (inst, root_index, rank))
         kinds_text = str(root.get('indirect_resources', ''))
         ids = [int(x) for x in kinds_text.split(',') if x.strip()] if kinds_text else []
-        kinds = []
+        kinds, all_kinds = [], []
         for rid in ids[1:]:
             k = next((x for x in self.res['images'] if x['index'] == rid), None)
             if k is None:
@@ -236,11 +303,12 @@ class ImageMap:
             # a kind of another numeric class (an integer texture in a table the instruction samples as float): not
             # read (zeros)
             kinds.append(k if k['numeric'] == img['numeric'] else None)
+            all_kinds.append(k)
         if self.res.get('srt_binding') is None:
             raise Unsupported('%s: no flattened SRT binding' % inst)
         self.heap_loads.add(load_pc[0])
         return {'root': root_index, 'rank': rank, 'mapping': img.get('mapping_offset', 0), 'kinds': kinds,
-                'load_pc': load_pc[0],
+                'all_kinds': all_kinds, 'load_pc': load_pc[0],
                 'dword': load_pc[1]}
 
     @staticmethod
@@ -255,7 +323,7 @@ class ImageMap:
         heap_kinds = {}
         for off, (img, _) in self.map.items():
             if off in self.heap:
-                for k in self.heap[off]['kinds']:
+                for k in self.heap[off]['all_kinds' if self.kyty_compute else 'kinds']:
                     if k is not None:
                         heap_kinds[k['index']] = k
                 continue
@@ -274,16 +342,26 @@ class ImageMap:
         for idx, k in sorted(heap_kinds.items()):
             # Kyty's image heap: set 1, binding 0, one array per image type aliasing the binding
             lines.append('layout(set = 1, binding = 0) uniform %s HEAP_%d[65536];' % (glsl_type(k), idx))
-        if self.heap:
+        if self.heap and self.kyty_compute:
+            # the slots of a heap table (the address is in the flattened block)
+            lines.append('layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer HeapSlots '
+                         '{ uint v; };')
+        elif self.heap:
             b = self.res['srt_binding']
             if self.res.get('srt_uniform'):
                 lines.append('layout(set = 0, binding = %d, scalar) uniform FlattenedSrt { uint w[16384]; } fsrt;' % b)
             else:
                 lines.append('layout(set = 0, binding = %d, std430) readonly buffer FlattenedSrt { uint w[]; } fsrt;' % b)
         nsmp = max((s['index'] + 1 for _, s in self.map.values() if s is not None), default=0)
+        if self.kyty_compute:
+            for variants in self.sampler_variants.values():
+                nsmp = max([nsmp] + [x['index'] + 1 for x in variants])
         if nsmp:
             sb = self.res.get('sampler_binding')
             lines.append('layout(set = 0, binding = %d) uniform sampler SMP[%d];' % (51 if sb is None else sb, nsmp))
+            if self.shadow:
+                lines.append('layout(set = 0, binding = %d) uniform samplerShadow SMPS[%d];' % (51 if sb is None else sb,
+                                                                                               nsmp))
         return '\n'.join(lines)
 
 
