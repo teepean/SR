@@ -6,7 +6,8 @@ titles and other emulators: the numbers are from one title and one machine, the 
 general.
 
 Setup: Ryzen 9 9950X, RTX 3090 (driver 620.85.02), Linux, 1080p. One test scene with a 10 s walk; "standing" and
-"walking" are its two phases (about 31 and 23-25 fps). Section 9 is about a second, much heavier scene (12 fps).
+"walking" are its two phases (about 31 and 23-25 fps). Section 9 is about a second, much heavier scene (12 fps), and
+section 9a about the same scene after section 9's fix (21.6 fps).
 
 Contents of this directory:
 
@@ -19,6 +20,7 @@ Contents of this directory:
 | `emulator-patches/rbfast.py` | fix 2 below (the script expects my counter patches in the tree; the change itself is three small edits, see below) |
 | `emulator-patches/psr0ee7.py` | section 9: a ray tracing library build recognised by its code, so the emulator's native BVH refit replaces its passes |
 | `emulator-patches/psrcheck.py`, `psrroot.py` | section 9: the check that compares the native refit with the guest passes, and the fix for what it found |
+| `emulator-patches/inflightwait1.py` | section 9a: the command thread waits for a readback copy in flight by the copy's completion flag, not by the queue position it was ordered at (expects my counter patches in the tree, like `rbfast.py`) |
 
 ## 1. Method: what worked
 
@@ -159,6 +161,7 @@ slack: splitting or speeding up the command thread further is not worth building
 6 ms less GPU time per frame. Before the fixes the same delay test gave about 1:1 after 3 ms of slack (the fixes
 took ~7 ms out of the command thread's walking frame), so the answer moves with the build: repeat the test. A
 prediction made from traces alone ("draw time converts at 0.7 or more") was wrong by an order of magnitude.
+The answer also moves with the scene: in the heavy scene of section 9a the command thread paces the frame.
 
 GPU time of a walking frame (30.6 ms, timeline capture): draws ~9, 31 large compute dispatches 10.8, small
 dispatches that run alone 6.5 (section 3a), small overlapped dispatches 1-2, the emulator's own jobs and copies the
@@ -338,6 +341,51 @@ compute dispatches 3,892 against 2,123, and 1,239 indirect dispatches with THREA
   around the indirect dispatches (+1.3 %), a leaner barrier before the conversion pass (+3 %, and +0.3 fps on the
   second try): small, because the cost is the NUMBER of serialized operations, not the barriers between them.
 
+## 9a. The same heavy scene after the refit fix: the command thread paces it
+
+With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest operations, ~1,950 dispatches and
+~2,250 draws per frame). Unlike the first scene (section 3b), the command thread paces this frame.
+
+- **Where the command thread's time goes** (CPU samples of one walk: 36 ms per frame on the CPU, ~31 ms of it work):
+  serving the game threads' readbacks 3.9 ms, binding resources for operations that the resolve thread (the one that
+  prepares operations ahead) could not prepare 3.7, buffer bindings 3.4, draw state 3.3, descriptor writes 2.8,
+  page protection changes 2.6 (plus 0.9 inside the readback service), dispatch recording 2.1, command processing
+  2.0, images 1.9, and 4.7 ms spinning while it waits for the resolve thread. mprotect alone is ~3.3 ms per frame:
+  ~640 calls of ~5 us. No single class is large enough to halve the frame.
+- **One stack, measured in mirrored arms** (draws per window equal in all): five command-thread changes together
+  took the frame from 46.2 to 44.2-44.9 ms (+0.85 fps). The faster converted programs that save 3.3 ms of GPU time
+  per frame, and gave 0 fps on their own, add +0.25 fps on top of the stack (43.6-44.6 ms). Command-thread time
+  converts at about 0.4 here, and GPU time starts to count only once the command thread is cut: both stages are
+  near the frame time, and 30 fps needs cuts in both.
+- **The five changes:**
+  - Lazy relaxation: when the command thread only loosens a page's protection, it changes its own state and leaves
+    the kernel stricter; the next fault on the page applies the state. Its mprotect time 788 -> 583 ms per 10 s;
+    +0.45 fps here and +1.1 fps in the first scene's walk.
+  - Wait for the copy, not for the queue (`emulator-patches/inflightwait1.py`): when a game thread's readback of a
+    page was in flight, the command thread's own read of that page waited for the queue position the copy had been
+    ordered at, which means a submit and a wait for everything recorded before it. It now waits for the copy's
+    completion flag: such waits 276 -> 86 ms per 10 s. The old wait included the same flag, so nothing new can block.
+  - Reading the counts of indirect dispatches only when a group count is really needed, and applying the "no
+    access" protections of an operation's buffer hand-overs merged at the end of the operation (calls 80k -> 57k per
+    10 s): +0.35 fps together.
+  - A readback whose writers are recorded but not yet submitted submits them and copies on the readback queue,
+    instead of a copy at the end of the queue that waits for everything recorded: +0.3 fps when tried alone.
+- **What did not help:**
+  - A copy made ahead for the descriptor tables that the resolve thread may not read because the GPU wrote them:
+    about 80 % of the command thread's reads of GPU-written bytes have their writer EARLIER IN THE SAME FRAME, so
+    when the resolve thread walks the table no copy can hold the new bytes yet. Letting it predict from the old
+    bytes cut its refusals from 251 to 118 operations per frame, but ~100 per frame then failed revalidation (the
+    data changes every frame). The structural fix is to fetch such descriptors on the GPU.
+  - Skipping protection changes for pages already in the wanted state: mprotect costs per CALL (VMA work and a TLB
+    shootdown IPI; this CPU and kernel have no INVLPGB), not per page. 282k skipped pages per 10 s saved 0.17 ms
+    per frame, because the pages sat inside runs that still needed the call.
+  - Per-shape plans for the bindings: operation shapes repeat 94-99 %, but most buffer bindings already hit a memo
+    and whole operations (same buffers too) repeat only 13-23 %.
+  - Byte-exact edges for the 64-byte "GPU-written" line marks: refused look-ahead reads 295k -> 35k per 10 s, but
+    frames got 1.2 ms slower: keeping the edges exact cost more than the fewer refusals saved.
+- **Single changes below ~1.5 ms of command-thread time per frame did not show in fps arms on their own** (run to
+  run noise of these walks); stacking them, as above, did.
+
 ## 10. Open
 
 - Draw-phase time per operation kind (the GPU-side causal test is done: section 3b).
@@ -346,3 +394,7 @@ compute dispatches 3,892 against 2,123, and 1,239 indirect dispatches with THREA
 - The hand-over of each readback to the command thread costs ~0.1 ms, about 170 times per frame; cause unknown.
 - Memory shared in place (imported host memory) for everything except textures: how fast the GPU reads and writes
   it is the first thing to measure.
+- Section 9a: the page tracker holds a 4 MiB region's spin lock across the mprotect call (60k contended acquisitions,
+  ~0.7 s of spinning per 10 s, all threads); whether the command thread is among the spinners is being counted.
+- Section 9a: descriptors that the GPU writes in the same frame, fetched on the GPU instead of walked on the CPU
+  (buffers through device addresses; images still need the CPU-side descriptor-to-view map).
