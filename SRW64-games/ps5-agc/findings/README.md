@@ -21,6 +21,7 @@ Contents of this directory:
 | `emulator-patches/psr0ee7.py` | section 9: a ray tracing library build recognised by its code, so the emulator's native BVH refit replaces its passes |
 | `emulator-patches/psrcheck.py`, `psrroot.py` | section 9: the check that compares the native refit with the guest passes, and the fix for what it found |
 | `emulator-patches/inflightwait1.py` | section 9a: the command thread waits for a readback copy in flight by the copy's completion flag, not by the queue position it was ordered at (expects my counter patches in the tree, like `rbfast.py`) |
+| `emulator-patches/starveflush1.py`, `2`, `3` | section 9a: the command thread submits its recorded work while it waits for the next operation (apply in order; 2 fixes a boot-time flush on a lane not yet bound, 3 adds the "at once outside a render pass" mode) |
 
 ## 1. Method: what worked
 
@@ -370,6 +371,24 @@ With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest opera
     10 s): +0.35 fps together.
   - A readback whose writers are recorded but not yet submitted submits them and copies on the readback queue,
     instead of a copy at the end of the queue that waits for everything recorded: +0.3 fps when tried alone.
+- **Where the GPU's idle time goes, and what ends it** (the same nsys capture, CPU samples against the union of the
+  GPU workloads): the GPU is busy 35.5 ms and idle 9.7 ms a frame, in ~52 short gaps (~186 us each). The command
+  thread is busy in them (8.2 of 9.7 ms), spread over all its work classes, which is why its time converts at ~0.4
+  (about a quarter of it falls in gaps). Ceiling: with no gaps the frame is the GPU's 35.5 ms (28 fps), with the
+  converted programs ~32 ms. Almost every gap ends right after a vkQueueSubmit (9.57 of 9.68 ms). Counting the
+  pipeline binds the record thread had replayed since its last submit: in 1.6 ms/frame of gaps >= 10 operations were
+  recorded but not submitted while the record thread sat idle, and there the command thread's top item was its wait for
+  the next operation from the resolve thread. Its "submit when the GPU is idle" check runs only at the end of an
+  operation; when the GPU drains after that, nothing submits until the next operation has arrived and finished.
+  Starvation flush (`emulator-patches/starveflush1.py` + `2` + `3`): while the command thread waits for work it
+  submits its recorded commands: at once outside a render pass, inside one only when the GPU is idle (a submit splits
+  the pass). That class fell from 1.57 to 0.49 ms/frame; +0.4 fps for the idle-only form, +0.18 more for the "at once"
+  form. Submitting inside render passes whenever the GPU is idle, and splitting passes for it, gave 0. The record thread
+  itself is not a limiter (busy 3.45 ms/frame inside gaps, waiting otherwise). The rest of the gap time (~7 ms/frame)
+  had nothing recorded yet: command-thread speed.
+- **The whole stack, confirmed** (the five changes + the starvation flush + the converted programs, mirrored arms,
+  draws equal): heavy scene 45.6 / 46.3 -> 45.2 / 44.6 ms (+0.5 fps; the stepwise arms gave +1.05), first scene's walk
+  41.6 / 41.4 -> 39.6 / 39.3 ms (+1.2 fps, +5 %).
 - **What did not help:**
   - A copy made ahead for the descriptor tables that the resolve thread may not read because the GPU wrote them:
     about 80 % of the command thread's reads of GPU-written bytes have their writer EARLIER IN THE SAME FRAME, so
