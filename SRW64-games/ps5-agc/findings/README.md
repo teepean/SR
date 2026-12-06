@@ -381,6 +381,13 @@ With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest opera
     per frame, because the pages sat inside runs that still needed the call.
   - Per-shape plans for the bindings: operation shapes repeat 94-99 %, but most buffer bindings already hit a memo
     and whole operations (same buffers too) repeat only 13-23 %.
+  - Byte-exact edges for the 64-byte "GPU-written" line marks: refused look-ahead reads 295k -> 35k per 10 s, but
+    the frame got 0.9 fps slower (mirrored arms on top of the stack, draws equal): keeping the edges exact costs the
+    command thread more than the fewer refusals save. (A first result had been void: the arm script read the log of
+    an older run when a run label was reused; it now refuses a used label.)
+  - Taking mprotect out of the page tracker's lock: a 4 MiB region's spin lock is held across the mprotect call
+    (60k contended acquisitions and ~0.7 s of spinning per 10 s), but the command thread's own spinning is only
+    ~0.43 ms per frame; the rest is game threads, which are not on the frame path here.
 - **Single changes below ~1.5 ms of command-thread time per frame did not show in fps arms on their own** (run to
   run noise of these walks); stacking them, as above, did.
 
@@ -392,10 +399,5 @@ With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest opera
 - The hand-over of each readback to the command thread costs ~0.1 ms, about 170 times per frame; cause unknown.
 - Memory shared in place (imported host memory) for everything except textures: how fast the GPU reads and writes
   it is the first thing to measure.
-- Section 9a: the page tracker holds a 4 MiB region's spin lock across the mprotect call (60k contended acquisitions,
-  ~0.7 s of spinning per 10 s, all threads); whether the command thread is among the spinners is being counted.
 - Section 9a: descriptors that the GPU writes in the same frame, fetched on the GPU instead of walked on the CPU
   (buffers through device addresses; images still need the CPU-side descriptor-to-view map).
-- Section 9a: byte-exact edges for the 64-byte "GPU-written" line marks cut refused look-ahead reads from 295k to 35k
-  per 10 s; their frame effect is being measured again (an earlier result was void: the arm script had read the log
-  of an older run when a run label was reused; it now refuses a used label).
