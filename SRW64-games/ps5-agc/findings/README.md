@@ -381,8 +381,6 @@ With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest opera
     per frame, because the pages sat inside runs that still needed the call.
   - Per-shape plans for the bindings: operation shapes repeat 94-99 %, but most buffer bindings already hit a memo
     and whole operations (same buffers too) repeat only 13-23 %.
-  - Byte-exact edges for the 64-byte "GPU-written" line marks: refused look-ahead reads 295k -> 35k per 10 s, but
-    frames got 1.2 ms slower: keeping the edges exact cost more than the fewer refusals saved.
 - **Single changes below ~1.5 ms of command-thread time per frame did not show in fps arms on their own** (run to
   run noise of these walks); stacking them, as above, did.
 
@@ -398,3 +396,6 @@ With section 9's fix in, the scene runs at 21.6 fps (46.2 ms; ~5,000 guest opera
   ~0.7 s of spinning per 10 s, all threads); whether the command thread is among the spinners is being counted.
 - Section 9a: descriptors that the GPU writes in the same frame, fetched on the GPU instead of walked on the CPU
   (buffers through device addresses; images still need the CPU-side descriptor-to-view map).
+- Section 9a: byte-exact edges for the 64-byte "GPU-written" line marks cut refused look-ahead reads from 295k to 35k
+  per 10 s; their frame effect is being measured again (an earlier result was void: the arm script had read the log
+  of an older run when a run label was reused; it now refuses a used label).
