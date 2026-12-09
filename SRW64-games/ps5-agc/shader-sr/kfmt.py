@@ -96,18 +96,20 @@ def load_function(fmt, swizzle):
            'uvec4 %s(BufAddr ba) {' % name,
            '    uvec4 r = uvec4(%s);' % ', '.join(consts)]
     if mem:
-        out.append('    if (buf_fok(ba, %du, %du)) {' % (size, shift))
-        out.append('        uint a = ba.off & ~%du;' % (min(4, size) - 1))
+        # (fmtsel1) read, then pick by the element test: no branch (a read past the buffer is the device's robust
+        # access, its value is dropped)
+        out.append('    bool in_ = buf_fok(ba, %du, %du);' % (size, shift))
+        out.append('    uint a = ba.off & ~%du;' % (min(4, size) - 1))
         if offs is not None:
-            out.append('        uint raw = kbuf[ba.buf].d[a >> 2];')
+            out.append('    uint raw = kbuf[ba.buf].d[a >> 2];')
         for k in sorted(mem):
             c = mem[k]
             if offs is not None:
                 x = 'bitfieldExtract(raw, %d, %d)' % (offs[c], bits[c])
             else:
                 x = _raw(bits[c], 'a + %du' % (c * bits[c] // 8) if c else 'a')
-            out.append('        r.%s = %s;' % ('xyzw'[k], _normalize(t, bits[c], x)))
-        out.append('    }')
+            out.append('    uint m%d_ = %s;' % (k, _normalize(t, bits[c], x)))
+            out.append('    r.%s = mix(r.%s, m%d_, in_);' % ('xyzw'[k], 'xyzw'[k], k))
     out += ['    return r;', '}']
     return name, '\n'.join(out)
 

@@ -81,7 +81,8 @@ BufAddr buf_addr(uint w0, uint w1, uint w2, uint w3, uint index, uint offset) {
 // words or dwords by the format's component size (shift 0 / 1 / 2), as the view the emulator's module reads through
 bool buf_fok(BufAddr b, uint bytes, uint shift) {
     uint end = b.off + bytes - 1u;
-    return end >= b.off && (end >> shift) < (b.w2 >> shift);
+    bool nowrap_ = end >= b.off, inside_ = (end >> shift) < (b.w2 >> shift);
+    return nowrap_ && inside_;
 }
 void probe_store(BufAddr b) {}
 void probe_sload(uint64_t a, uint v) {}
@@ -93,27 +94,34 @@ const uint LOOP_LIMIT = 65536u;     // translated loops end after this many iter
 // bitmap, which the emulator turns into a cached page after the submit); every page read is marked in the use bitmap
 // (the buffer cache keeps it). Guest addresses from 2^43 are packed behind the first 2^40 bytes.
 uint kdma_page(uint64_t a) {
-    uint64_t p = a >= 0x80000000000ul ? a - 0x70000000000ul : a;
+    uint64_t packed_ = a - 0x70000000000ul;
+    uint64_t p = mix(a, packed_, a >= 0x80000000000ul);      // (selhelp1: selects, no branches, in these helpers)
     return uint(p >> 14);
 }
-uint kdma_load32(uint64_t a) {
-    uint page = kdma_page(a);
+// (pagecache1) the device address of a page, its marks set once per page and thread: a cache of the last two pages
+uint KPC0_ = 0xffffffffu, KPC1_ = 0xffffffffu;
+uint64_t KPD0_ = 0ul, KPD1_ = 0ul;
+uint64_t kdma_dev(uint page) {
+    if (page == KPC0_) return KPD0_;
+    if (page == KPC1_) return KPD1_;
     uint64_t dev = kpages.e[page];
-    uint v = 0u;
-    if (dev == 0ul) atomicOr(kmarks.w[page >> 5], 1u << (page & 31u));
-    else v = W32(dev + (a & 0x3ffful)).v;
     uint word = (page >> 5) + KYTY_USE_WORDS, bit = 1u << (page & 31u);
+    if (dev == 0ul) atomicOr(kmarks.w[page >> 5], bit);
     if ((kmarks.w[word] & bit) == 0u) atomicOr(kmarks.w[word], bit);
+    KPC1_ = KPC0_; KPD1_ = KPD0_;
+    KPC0_ = page; KPD0_ = dev;
+    return dev;
+}
+uint kdma_load32(uint64_t a) {
+    uint64_t dev = kdma_dev(kdma_page(a));
+    uint v = 0u;
+    if (dev != 0ul) v = W32(dev + (a & 0x3ffful)).v;
     return v;
 }
 // the device address of a guest address (0: not cached), with the use and fault marks (the emulator's
 // get_bda_pointer)
 uint64_t kdma_pointer(uint64_t a) {
-    uint page = kdma_page(a);
-    uint64_t dev = kpages.e[page];
-    uint word = (page >> 5) + KYTY_USE_WORDS, bit = 1u << (page & 31u);
-    if ((kmarks.w[word] & bit) == 0u) atomicOr(kmarks.w[word], bit);
-    if (dev == 0ul) atomicOr(kmarks.w[page >> 5], bit);
+    uint64_t dev = kdma_dev(kdma_page(a));
     return dev == 0ul ? 0ul : dev + (a & 0x3ffful);
 }
 // a lane's load of 8, 16 or 32 bits at any byte address (the emulator's LoadBda): the dword that holds the first
@@ -137,13 +145,9 @@ uint kdma_load_any(uint64_t a, uint bits) {
 }
 // (glc / dlc: coherent and volatile, as the emulator's coherent variant)
 uint kdma_load32c(uint64_t a) {
-    uint page = kdma_page(a);
-    uint64_t dev = kpages.e[page];
+    uint64_t dev = kdma_dev(kdma_page(a));
     uint v = 0u;
-    if (dev == 0ul) atomicOr(kmarks.w[page >> 5], 1u << (page & 31u));
-    else v = C32(dev + (a & 0x3ffful)).v;
-    uint word = (page >> 5) + KYTY_USE_WORDS, bit = 1u << (page & 31u);
-    if ((kmarks.w[word] & bit) == 0u) atomicOr(kmarks.w[word], bit);
+    if (dev != 0ul) v = C32(dev + (a & 0x3ffful)).v;
     return v;
 }
 // A buffer access through a V# the program holds as four numbers (the emulator's indirect buffer): word 0 and the
@@ -156,13 +160,13 @@ struct KDmaBuf {
 KDmaBuf kdma_buf(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset) {
     KDmaBuf b;
     b.stride = (w1 >> 16) & 0x3fffu;
-    b.swz = b.stride != 0u && (w1 >> 31) != 0u;
-    uint idx = index + (((w3 >> 23) & 1u) != 0u ? LANE0 : 0u);
-    uint rel = idx * b.stride + offset;
-    if (b.swz) {
-        uint sh = ((w3 >> 21) & 3u) + 3u, n = 1u << sh;
-        rel = ((idx >> sh) * b.stride + (offset & ~3u)) * n + ((idx & (n - 1u)) << 2) + (offset & 3u);
-    }
+    bool stride_ = b.stride != 0u, swzbit_ = (w1 >> 31) != 0u;
+    b.swz = stride_ && swzbit_;
+    uint idx = index + mix(0u, LANE0, ((w3 >> 23) & 1u) != 0u);
+    uint sh = ((w3 >> 21) & 3u) + 3u, n = 1u << sh;
+    uint plain_ = idx * b.stride + offset;
+    uint swizzled_ = ((idx >> sh) * b.stride + (offset & ~3u)) * n + ((idx & (n - 1u)) << 2) + (offset & 3u);
+    uint rel = mix(plain_, swizzled_, b.swz);
     b.addr = packUint2x32(uvec2(w0, w1 & 0xffffu)) + uint64_t(rel + soffset);
     b.off = offset;
     b.records = w2;
@@ -174,34 +178,94 @@ KDmaBuf kdma_buf(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, ui
     b.rawidx_ok = idx < b.rawrec;
     return b;
 }
-bool kdma_payload(uint size, uint offset, uint bytes) { return size >= bytes && offset <= size - bytes; }
+bool kdma_payload(uint size, uint offset, uint bytes) {
+    bool fits_ = size >= bytes, inside_ = offset <= size - bytes;
+    return fits_ && inside_;
+}
 // are `bytes` bytes at displacement `disp` of the access inside the buffer, by the descriptor's bounds mode
 bool kdma_in(KDmaBuf b, uint disp, uint bytes, bool formatted) {
     uint o = b.off + disp;
-    bool structured = b.idx_ok && (formatted ? kdma_payload(b.stride, o, bytes) : o < b.stride);
-    bool raw = b.s_ok && (b.swz ? (b.rawidx_ok && kdma_payload(b.stride, o, bytes)) : kdma_payload(b.rawrec, o, bytes));
-    return b.mode == 0u ? structured : (b.mode == 1u ? b.idx_ok : (b.mode == 2u ? b.records != 0u : raw));
+    bool element_ = kdma_payload(b.stride, o, bytes), below_ = o < b.stride, whole_ = kdma_payload(b.rawrec, o, bytes);
+    bool record_ = mix(below_, element_, formatted);
+    bool structured = b.idx_ok && record_;
+    bool swizzled_ = b.rawidx_ok && element_;
+    bool rawpick_ = mix(whole_, swizzled_, b.swz);
+    bool raw = b.s_ok && rawpick_;
+    bool any_ = b.records != 0u;
+    return mix(mix(mix(raw, any_, b.mode == 2u), b.idx_ok, b.mode == 1u), structured, b.mode == 0u);
 }
 // The accesses, one function each (they stay functions in the module: spvnoinline.py; the emulator's module has
 // one per kind of load too). n dwords of a raw load:
 uvec4 kdma_load_dwords(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset, uint n) {
     KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
     uvec4 r = uvec4(0u);
-    for (uint k = 0u; k < n; k++)
-        if (b.valid && kdma_in(b, 4u * k, 4u, false)) r[k] = kdma_load32((b.addr & ~3ul) + uint64_t(4u * k));
+    uint64_t a = b.addr & ~3ul;
+    // which of the n dwords are inside the buffer (kdmalean1: the page of a load is looked up once)
+    bool i0_ = kdma_in(b, 0u, 4u, false), i1_ = kdma_in(b, 4u, 4u, false), i2_ = kdma_in(b, 8u, 4u, false),
+         i3_ = kdma_in(b, 12u, 4u, false);
+    bool n0_ = n > 0u, n1_ = n > 1u, n2_ = n > 2u, n3_ = n > 3u;
+    bool v0_ = b.valid && n0_, v1_ = b.valid && n1_, v2_ = b.valid && n2_, v3_ = b.valid && n3_;
+    bvec4 in_ = bvec4(v0_ && i0_, v1_ && i1_, v2_ && i2_, v3_ && i3_);
+    if ((uint(a) & 0x3fffu) + 4u * n <= 0x4000u) {
+        // all dwords on one 16 KiB page: one page-table read, the marks once (they are ORs: the same bitmap)
+        if (any(in_)) {
+            uint64_t dev = kdma_dev(kdma_page(a));
+            if (dev != 0ul) {
+                uint64_t q = dev + (a & 0x3ffful);
+                if (in_.x) r.x = W32(q).v;
+                if (in_.y) r.y = W32(q + 4ul).v;
+                if (in_.z) r.z = W32(q + 8ul).v;
+                if (in_.w) r.w = W32(q + 12ul).v;
+            }
+        }
+    } else {
+        // the dwords cross a page: each one looked up on its own, as before (no loop and no indexed local: the
+        // result and the flags stay values, not stack variables)
+        if (in_.x) r.x = kdma_load32(a);
+        if (in_.y) r.y = kdma_load32(a + 4ul);
+        if (in_.z) r.z = kdma_load32(a + 8ul);
+        if (in_.w) r.w = kdma_load32(a + 12ul);
+    }
     return r;
 }
 uvec4 kdma_load_dwords_c(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset, uint n) {
     KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
     uvec4 r = uvec4(0u);
-    for (uint k = 0u; k < n; k++)
-        if (b.valid && kdma_in(b, 4u * k, 4u, false)) r[k] = kdma_load32c((b.addr & ~3ul) + uint64_t(4u * k));
+    uint64_t a = b.addr & ~3ul;
+    // which of the n dwords are inside the buffer (kdmalean1: the page of a load is looked up once)
+    bool i0_ = kdma_in(b, 0u, 4u, false), i1_ = kdma_in(b, 4u, 4u, false), i2_ = kdma_in(b, 8u, 4u, false),
+         i3_ = kdma_in(b, 12u, 4u, false);
+    bool n0_ = n > 0u, n1_ = n > 1u, n2_ = n > 2u, n3_ = n > 3u;
+    bool v0_ = b.valid && n0_, v1_ = b.valid && n1_, v2_ = b.valid && n2_, v3_ = b.valid && n3_;
+    bvec4 in_ = bvec4(v0_ && i0_, v1_ && i1_, v2_ && i2_, v3_ && i3_);
+    if ((uint(a) & 0x3fffu) + 4u * n <= 0x4000u) {
+        // all dwords on one 16 KiB page: one page-table read, the marks once (they are ORs: the same bitmap)
+        if (any(in_)) {
+            uint64_t dev = kdma_dev(kdma_page(a));
+            if (dev != 0ul) {
+                uint64_t q = dev + (a & 0x3ffful);
+                if (in_.x) r.x = C32(q).v;
+                if (in_.y) r.y = C32(q + 4ul).v;
+                if (in_.z) r.z = C32(q + 8ul).v;
+                if (in_.w) r.w = C32(q + 12ul).v;
+            }
+        }
+    } else {
+        // the dwords cross a page: each one looked up on its own, as before (no loop and no indexed local: the
+        // result and the flags stay values, not stack variables)
+        if (in_.x) r.x = kdma_load32c(a);
+        if (in_.y) r.y = kdma_load32c(a + 4ul);
+        if (in_.z) r.z = kdma_load32c(a + 8ul);
+        if (in_.w) r.w = kdma_load32c(a + 12ul);
+    }
     return r;
 }
 // 8 or 16 bits: the dword that holds them, then the byte (word) the address names
 uint kdma_load_sub(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset, uint bits) {
     KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
-    uint v = (b.valid && kdma_in(b, 0u, bits >> 3, false)) ? kdma_load32(b.addr & ~3ul) : 0u;
+    bool in_ = kdma_in(b, 0u, bits >> 3, false);
+    bool ok_ = b.valid && in_;
+    uint v = ok_ ? kdma_load32(b.addr & ~3ul) : 0u;
     uint byte = uint(b.addr) & (bits == 8u ? 3u : 2u);
     return bitfieldExtract(v, int(byte << 3), int(bits));
 }
@@ -221,38 +285,67 @@ uint kdma_ufloat(uint raw, uint mbits) {
     float normal = uintBitsToFloat(((exponent + 112u) << 23) | m32);
     float special = uintBitsToFloat(0x7f800000u | m32);
     float subnormal = float(mantissa) * (mbits == 6u ? 9.5367431640625e-07 : 1.9073486328125e-06);   // 2^(-14 - mbits)
-    return floatBitsToUint(exponent == 31u ? special : (exponent == 0u ? subnormal : normal));
+    return floatBitsToUint(mix(mix(normal, subnormal, exponent == 0u), special, exponent == 31u));
 }
 uint kdma_convert(uint format, uint selector, uint component, uint raw) {
     uint e = KFMT_ENT[((format < 78u ? format : 0u) << 2) + (component < 4u ? component : 0u)];
-    uint value = selector == 1u ? (((e >> 18) & 1u) != 0u ? 1u : 0x3f800000u) : 0u;
+    uint one_ = mix(0x3f800000u, 1u, ((e >> 18) & 1u) != 0u);
+    uint value = mix(0u, one_, selector == 1u);
     if (selector >= 4u) {
         int width = int(e & 63u), offset = int((e >> 6) & 31u);
-        uint x = ((e >> 11) & 1u) != 0u ? uint(bitfieldExtract(int(raw), offset, width)) : bitfieldExtract(raw, offset, width);
+        uint unsigned_ = bitfieldExtract(raw, offset, width), signed_ = uint(bitfieldExtract(int(raw), offset, width));
+        uint x = mix(unsigned_, signed_, ((e >> 11) & 1u) != 0u);
         switch ((e >> 12) & 63u) {
 KYTY_FORMAT_CASES
         default: value = x; break;
         }
     }
-    return ((e >> 19) & 1u) != 0u ? 0u : value;
+    return mix(value, 0u, ((e >> 19) & 1u) != 0u);
 }
 // output component with selector `selector` (3 bits of word 3) of a formatted load
 uint kdma_format_component(KDmaBuf b, uint format, uint selector) {
     uvec4 g = KFMT_GEO[format < 78u ? format : 0u];
     uint component = (selector - 4u) % g.y;
     uint64_t address = (b.addr & ~uint64_t(g.w)) + uint64_t(component * g.z);
-    bool ok = g.x != 0u && selector >= 4u && kdma_in(b, 0u, g.x, true);
+    bool has_ = g.x != 0u, picked_ = selector >= 4u, in_ = kdma_in(b, 0u, g.x, true);
+    bool both_ = has_ && picked_;
+    bool ok = both_ && in_;
     uint raw = (ok ? kdma_load32(address & ~3ul) : 0u) >> ((uint(address) & 3u) << 3);
     return kdma_convert(format, selector, component, raw);
 }
 // n output components of a formatted load: component k by the selector in bits [3k + 2 : 3k] of word 3
-uvec4 kdma_load_format(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset, uint n) {
+// (fmtn1: one function per number of components; the count is a literal where the load stands)
+uvec4 kdma_load_format_1u(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset) {
     KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
     uint f = (w3 >> 12) & 0x7fu;
-    uvec4 r = uvec4(0u);
-    for (uint k = 0u; k < n; k++) r[k] = kdma_format_component(b, f, (w3 >> (3u * k)) & 7u);
-    return r;
+    uint r0 = kdma_format_component(b, f, w3 & 7u);
+    return uvec4(r0, 0u, 0u, 0u);
 }
+uvec4 kdma_load_format_2u(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset) {
+    KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
+    uint f = (w3 >> 12) & 0x7fu;
+    uint r0 = kdma_format_component(b, f, w3 & 7u);
+    uint r1 = kdma_format_component(b, f, (w3 >> 3) & 7u);
+    return uvec4(r0, r1, 0u, 0u);
+}
+uvec4 kdma_load_format_3u(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset) {
+    KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
+    uint f = (w3 >> 12) & 0x7fu;
+    uint r0 = kdma_format_component(b, f, w3 & 7u);
+    uint r1 = kdma_format_component(b, f, (w3 >> 3) & 7u);
+    uint r2 = kdma_format_component(b, f, (w3 >> 6) & 7u);
+    return uvec4(r0, r1, r2, 0u);
+}
+uvec4 kdma_load_format_4u(uint w0, uint w1, uint w2, uint w3, uint index, uint offset, uint soffset) {
+    KDmaBuf b = kdma_buf(w0, w1, w2, w3, index, offset, soffset);
+    uint f = (w3 >> 12) & 0x7fu;
+    uint r0 = kdma_format_component(b, f, w3 & 7u);
+    uint r1 = kdma_format_component(b, f, (w3 >> 3) & 7u);
+    uint r2 = kdma_format_component(b, f, (w3 >> 6) & 7u);
+    uint r3 = kdma_format_component(b, f, (w3 >> 9) & 7u);
+    return uvec4(r0, r1, r2, r3);
+}
+#define kdma_load_format(w0, w1, w2, w3, index, offset, soffset, n) kdma_load_format_##n(w0, w1, w2, w3, index, offset, soffset)
 #endif
 #if KYTY_BUFFERS
 #define MEM32(b) kbuf[(b).buf].d[(b).off >> 2]
@@ -298,6 +391,25 @@ def kyty_format_functions(memory):
     sub('uint raw = bits == 32u ? W32(a).v : (bits == 16u ? uint(W16(a).v) : uint(W8(a).v));',
         'uint raw = bits == 32u ? kbuf[ba.buf].d[a >> 2] : (bits == 16u ? uint(kbuf16[ba.buf].w[a >> 1]) : '
         'uint(kbuf8[ba.buf].b[a]));')
+    # (fmtsel1) loads: read, then pick by the element test - no branch around the reads of a bound buffer
+    sub('        uint raw = buf_fok(ba, fbytes, fshift) ? kbuf[ba.buf].d[ba.off >> 2] : 0u;\n',
+        '        bool pin_ = buf_fok(ba, fbytes, fshift);\n'
+        '        uint praw_ = kbuf[ba.buf].d[ba.off >> 2];\n'
+        '        uint raw = mix(0u, praw_, pin_);\n')
+    sub('''    if (n > 0u && (fmt < 30u || fmt > 55u) && buf_fok(ba, fbytes, fshift)) {
+        c0 = buf_fmt_plain(ba, 0u, bits, type);
+        if (n > 1u) c1 = buf_fmt_plain(ba, 1u, bits, type);
+        if (n > 2u) c2 = buf_fmt_plain(ba, 2u, bits, type);
+        if (n > 3u) c3 = buf_fmt_plain(ba, 3u, bits, type);
+    }
+''', '''    bool in_ = buf_fok(ba, fbytes, fshift);
+    if (n > 0u && (fmt < 30u || fmt > 55u)) {
+        c0 = mix(0.0, buf_fmt_plain(ba, 0u, bits, type), in_);
+        if (n > 1u) c1 = mix(0.0, buf_fmt_plain(ba, 1u, bits, type), in_);
+        if (n > 2u) c2 = mix(0.0, buf_fmt_plain(ba, 2u, bits, type), in_);
+        if (n > 3u) c3 = mix(0.0, buf_fmt_plain(ba, 3u, bits, type), in_);
+    }
+''')
     assert 'W32(' not in text and 'W16(' not in text and 'W8(' not in text and 'pc.' not in text and '.dev' not in text
     return text
 
@@ -497,10 +609,13 @@ uint own_first(uint x0, uint x1) { return x0; }   // readfirstlane of a wave-uni
 // v_readfirstlane_b32 where lanes may be inactive: the value of the first lane with exec set (lane 0 when none is)
 uint wave_readfirst2(uint x0, uint x1) {
     uint b = subgroupBallot(EXB0).x;
-    uint v = subgroupShuffle(x0, b != 0u ? uint(findLSB(b)) : 0u);
+    uint first_ = uint(findLSB(b));
+    uint v = subgroupShuffle(x0, mix(0u, first_, b != 0u));
     if (gl_SubgroupInvocationID == 0u) { XS[xslot(HALF, 0u)] = b; XS[xslot(HALF, 1u)] = v; }
     barrier();
-    uint r = (XS[xslot(0u, 0u)] != 0u || XS[xslot(1u, 0u)] == 0u) ? XS[xslot(0u, 1u)] : XS[xslot(1u, 1u)];
+    uint mask_lo_ = XS[xslot(0u, 0u)], mask_hi_ = XS[xslot(1u, 0u)], value_lo_ = XS[xslot(0u, 1u)], value_hi_ = XS[xslot(1u, 1u)];
+    bool in_lo_ = mask_lo_ != 0u, none_hi_ = mask_hi_ == 0u;
+    uint r = mix(value_hi_, value_lo_, in_lo_ || none_hi_);
     XPH ^= 1u;
     return r;
 }
@@ -750,6 +865,31 @@ float snorm_exact(int sraw, uint bits) {
 // (the emulator's StoreFormattedPrepared / EncodeFormattedStoreComponent: EVERY component of the format is written,
 // one the instruction does not give is 0; a signed integer saturates to the component's range; d16: the data is two
 // 16-bit values per dword - integers as they are, the others halves that become floats first)
+void buf_fmt_store1(BufAddr ba, uint k, uint x, uint bits, uint type, bool d16) {
+    uint64_t a = ba.dev + uint64_t(k * (bits >> 3));
+    if (d16) {
+        if (type == 5u) x &= 0xffffu;
+        else if (type == 6u) x = uint(bitfieldExtract(int(x), 0, 16));
+        else x = floatBitsToUint(unpackHalf2x16(x & 0xffffu).x);
+    }
+    float f = uintBitsToFloat(x);
+    uint mask = bits == 32u ? 0xffffffffu : (1u << bits) - 1u;
+    uint raw;
+    if (type == 0u) raw = bits == 32u ? x : (packHalf2x16(vec2(f, 0.0)) & 0xffffu);
+    else if (type == 1u) raw = uint(roundEven(clamp(isnan(f) ? 0.0 : f, 0.0, 1.0) * float(mask)));
+    else if (type == 2u) {
+        float maxs = bits == 32u ? 2147483647.0 : float((1u << (bits - 1u)) - 1u);
+        raw = uint(int(roundEven(clamp(isnan(f) ? 0.0 : f, -1.0, 1.0) * maxs))) & mask;
+    } else if (type == 6u && bits < 32u) {
+        int top = int(mask >> 1);
+        raw = uint(clamp(int(x), -top - 1, top)) & mask;
+    } else raw = x & mask;
+    if (bits == 32u) W32(a).v = raw;
+    else if (bits == 16u) W16(a).v = uint16_t(raw);
+    else W8(a).v = uint8_t(raw);
+}
+// (fmtline1: straight code over the components, no loop: component k of the format is written when k < n; its data
+// is the instruction's component k when that exists (d16: two 16-bit values per dword), else 0)
 void buf_store_format(BufAddr ba, uvec4 data, uint ncomp, bool d16) {
     uint fmt = (ba.w3 >> 12) & 0x7fu;
     uint info = fmt < 78u ? FORMATS[fmt] : 0u;
@@ -757,30 +897,11 @@ void buf_store_format(BufAddr ba, uvec4 data, uint ncomp, bool d16) {
     uint fbytes = n * (bits >> 3);                                       // the element's size
     uint fshift = bits == 8u ? 0u : (bits == 16u ? 1u : 2u);
     if (n == 0u && pc.counters != 0ul) atomicAdd(Counters(pc.counters).v[1], 1u);
-    for (uint k = 0u; k < n && ba.ok; k++) {
-        uint64_t a = ba.dev + uint64_t(k * (bits >> 3));
-        uint x = 0u;
-        if (k < ncomp) x = d16 ? data[k >> 1] >> ((k & 1u) * 16u) : data[k];
-        if (d16) {
-            if (type == 5u) x &= 0xffffu;
-            else if (type == 6u) x = uint(bitfieldExtract(int(x), 0, 16));
-            else x = floatBitsToUint(unpackHalf2x16(x & 0xffffu).x);
-        }
-        float f = uintBitsToFloat(x);
-        uint mask = bits == 32u ? 0xffffffffu : (1u << bits) - 1u;
-        uint raw;
-        if (type == 0u) raw = bits == 32u ? x : (packHalf2x16(vec2(f, 0.0)) & 0xffffu);
-        else if (type == 1u) raw = uint(roundEven(clamp(isnan(f) ? 0.0 : f, 0.0, 1.0) * float(mask)));
-        else if (type == 2u) {
-            float maxs = bits == 32u ? 2147483647.0 : float((1u << (bits - 1u)) - 1u);
-            raw = uint(int(roundEven(clamp(isnan(f) ? 0.0 : f, -1.0, 1.0) * maxs))) & mask;
-        } else if (type == 6u && bits < 32u) {
-            int top = int(mask >> 1);
-            raw = uint(clamp(int(x), -top - 1, top)) & mask;
-        } else raw = x & mask;
-        if (bits == 32u) W32(a).v = raw;
-        else if (bits == 16u) W16(a).v = uint16_t(raw);
-        else W8(a).v = uint8_t(raw);
+    if (n > 0u && ba.ok) {
+        buf_fmt_store1(ba, 0u, ncomp > 0u ? data.x : 0u, bits, type, d16);
+        if (n > 1u) buf_fmt_store1(ba, 1u, ncomp > 1u ? (d16 ? data.x >> 16 : data.y) : 0u, bits, type, d16);
+        if (n > 2u) buf_fmt_store1(ba, 2u, ncomp > 2u ? (d16 ? data.y : data.z) : 0u, bits, type, d16);
+        if (n > 3u) buf_fmt_store1(ba, 3u, ncomp > 3u ? (d16 ? data.y >> 16 : data.w) : 0u, bits, type, d16);
     }
 }
 // unsigned small floats of the packed float formats: 5-bit exponent, 6 (11-bit) or 5 (10-bit) mantissa bits
@@ -793,13 +914,52 @@ float small_float(uint x, uint mbits) {
     float subnormal = float(mantissa) * (mbits == 6u ? 9.5367431640625e-07 : 1.9073486328125e-06);   // 2^(-14 - mbits)
     return mix(mix(normal, subnormal, exponent == 0u), special, exponent == 31u);
 }
+// (fmtline1) one component of a packed format: the bit field (offset bo, b bits) of the dword as a float
+float buf_fmt_packed(uint raw, uint bo, uint b, uint type) {
+    uint x = bitfieldExtract(raw, int(bo), int(b));
+    int sx = bitfieldExtract(int(raw), int(bo), int(b));
+    float val;
+    if (type == 0u) val = small_float(x, b - 5u);
+    else if (type == 1u) val = unorm_exact(x, b);
+    else if (type == 2u) val = max(snorm_exact(sx, b), -1.0);
+    else if (type == 3u) val = float(x);
+    else if (type == 4u) val = float(sx);
+    else if (type == 5u) val = uintBitsToFloat(x);
+    else val = uintBitsToFloat(uint(sx));
+    return val;
+}
+// (fmtline1) component k of a plain format: its bits from the buffer, as a float
+float buf_fmt_plain(BufAddr ba, uint k, uint bits, uint type) {
+    uint64_t a = ba.dev + uint64_t(k * (bits >> 3));
+    uint raw = bits == 32u ? W32(a).v : (bits == 16u ? uint(W16(a).v) : uint(W8(a).v));
+    int sraw = bits == 32u ? int(raw) : bitfieldExtract(int(raw), 0, int(bits));
+    float v;
+    if (type == 0u) v = bits == 32u ? uintBitsToFloat(raw) : unpackHalf2x16(raw).x;
+    else if (type == 1u) v = unorm_exact(raw, bits);
+    else if (type == 2u) v = max(snorm_exact(sraw, bits), -1.0);
+    else if (type == 3u) v = float(raw);
+    else if (type == 4u) v = float(sraw);
+    else if (type == 5u) v = uintBitsToFloat(raw);
+    else v = uintBitsToFloat(uint(sraw));
+    return v;
+}
+// (fmtline1) dst_sel: 0 -> 0, 1 -> 1, 4..7 -> x..w; a component the format lacks reads 0 (w: 1)
+float buf_fmt_pick(uint sel, uint n, float one, float c0, float c1, float c2, float c3) {
+    uint i = sel - 4u;
+    float c = mix(mix(mix(c3, c2, i == 2u), c1, i == 1u), c0, i == 0u);
+    float lacking = mix(0.0, one, sel == 7u);
+    float low = mix(0.0, one, sel == 1u);
+    return mix(low, mix(lacking, c, i < n), sel >= 4u);
+}
+// (fmtline1: straight code, no loop over the components and no local array - with a format that is known where the
+// load stands, as it is for a bound buffer, this folds to that format's loads and conversions)
 vec4 buf_load_format(BufAddr ba) {
     uint fmt = (ba.w3 >> 12) & 0x7fu;
     uint info = fmt < 78u ? FORMATS[fmt] : 0u;
     uint n = info & 7u, bits = (info >> 3) & 63u, type = info >> 9;
     uint fbytes = (fmt >= 30u && fmt <= 55u) ? 4u : n * (bits >> 3);      // the element's size
     uint fshift = (fmt >= 30u && fmt <= 55u) ? 2u : (bits == 8u ? 0u : (bits == 16u ? 1u : 2u));
-    float c[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
     if (fmt >= 30u && fmt <= 55u) {
         // packed formats, one dword (Kyty's BufferFormat.h layouts): 11_11_10 x11 y11 z10, 10_11_11 x10 y11 z11,
         // 2_10_10_10 x2 y10 z10 w10, 10_10_10_2 x10 y10 z10 w2 (from bit 0); variants UNorm, SNorm, UScaled, SScaled,
@@ -813,47 +973,20 @@ vec4 buf_load_format(BufAddr ba) {
                    (fam == 2u ? uvec4(0u, 2u, 12u, 22u) : uvec4(0u, 10u, 20u, 30u)));
         n = fam < 2u ? 3u : 4u;
         uint raw = ba.ok ? W32(ba.dev).v : 0u;
-        for (uint k = 0u; k < n; k++) {
-            uint b = bw[k];
-            uint x = bitfieldExtract(raw, int(bo[k]), int(b));
-            int sx = bitfieldExtract(int(raw), int(bo[k]), int(b));
-            float val;
-            if (type == 0u) val = small_float(x, b - 5u);
-            else if (type == 1u) val = unorm_exact(x, b);
-            else if (type == 2u) val = max(snorm_exact(sx, b), -1.0);
-            else if (type == 3u) val = float(x);
-            else if (type == 4u) val = float(sx);
-            else if (type == 5u) val = uintBitsToFloat(x);
-            else val = uintBitsToFloat(uint(sx));
-            c[k] = val;
-        }
+        c0 = buf_fmt_packed(raw, bo.x, bw.x, type);
+        c1 = buf_fmt_packed(raw, bo.y, bw.y, type);
+        c2 = buf_fmt_packed(raw, bo.z, bw.z, type);
+        if (n > 3u) c3 = buf_fmt_packed(raw, bo.w, bw.w, type);
     } else if (n == 0u && pc.counters != 0ul) atomicAdd(Counters(pc.counters).v[1], 1u);
-    for (uint k = 0u; k < n && ba.ok && (fmt < 30u || fmt > 55u); k++) {
-        uint64_t a = ba.dev + uint64_t(k * (bits >> 3));
-        uint raw = bits == 32u ? W32(a).v : (bits == 16u ? uint(W16(a).v) : uint(W8(a).v));
-        int sraw = bits == 32u ? int(raw) : bitfieldExtract(int(raw), 0, int(bits));
-        float maxu = bits == 32u ? 4294967295.0 : float((1u << bits) - 1u);
-        float maxs = bits == 32u ? 2147483647.0 : float((1u << (bits - 1u)) - 1u);
-        float v;
-        if (type == 0u) v = bits == 32u ? uintBitsToFloat(raw) : unpackHalf2x16(raw).x;
-        else if (type == 1u) v = unorm_exact(raw, bits);
-        else if (type == 2u) v = max(snorm_exact(sraw, bits), -1.0);
-        else if (type == 3u) v = float(raw);
-        else if (type == 4u) v = float(sraw);
-        else if (type == 5u) v = uintBitsToFloat(raw);
-        else v = uintBitsToFloat(uint(sraw));
-        c[k] = v;
+    if (n > 0u && (fmt < 30u || fmt > 55u) && ba.ok) {
+        c0 = buf_fmt_plain(ba, 0u, bits, type);
+        if (n > 1u) c1 = buf_fmt_plain(ba, 1u, bits, type);
+        if (n > 2u) c2 = buf_fmt_plain(ba, 2u, bits, type);
+        if (n > 3u) c3 = buf_fmt_plain(ba, 3u, bits, type);
     }
     float one = (type == 5u || type == 6u) ? uintBitsToFloat(1u) : 1.0;
-    vec4 r;
-    for (uint k = 0u; k < 4u; k++) {
-        // dst_sel: 0 -> 0, 1 -> 1, 4..7 -> x..w; a component the format lacks reads 0 (w: 1)
-        uint sel = (ba.w3 >> (3u * k)) & 7u;
-        float v = sel == 1u ? one : 0.0;
-        if (sel >= 4u) v = sel - 4u < n ? c[sel - 4u] : (sel == 7u ? one : 0.0);
-        r[k] = v;
-    }
-    return r;
+    return vec4(buf_fmt_pick(ba.w3 & 7u, n, one, c0, c1, c2, c3), buf_fmt_pick((ba.w3 >> 3) & 7u, n, one, c0, c1, c2, c3),
+                buf_fmt_pick((ba.w3 >> 6) & 7u, n, one, c0, c1, c2, c3), buf_fmt_pick((ba.w3 >> 9) & 7u, n, one, c0, c1, c2, c3));
 }
 // the number type of a buffer format: 0 float, 1 unorm, 2 snorm, 3 uscaled, 4 sscaled, 5 uint, 6 sint
 uint buf_format_type(uint fmt) {
@@ -866,17 +999,22 @@ uint buf_format_type(uint fmt) {
 // buffer_load_format_d16_*: n components as 16-bit values, two per dword (the emulator's LoadFormattedPrepared with
 // 16-bit data): an unsigned integer saturates at 0xffff, a signed one to the 16-bit range, the other formats go
 // through PackHalf2x16; a component beyond n is 0
+uint buf_fmt_d16(float f, uint type) {
+    uint x = floatBitsToUint(f);
+    if (type == 5u) return min(x, 0xffffu);
+    if (type == 6u) return uint(clamp(int(x), -32768, 32767)) & 0xffffu;
+    return packHalf2x16(vec2(f, 0.0)) & 0xffffu;
+}
 uvec2 buf_load_format_d16(BufAddr ba, uint n) {
     vec4 f = buf_load_format(ba);
     uint type = buf_format_type((ba.w3 >> 12) & 0x7fu);
-    uvec4 h = uvec4(0u);
-    for (uint k = 0u; k < n; k++) {
-        uint x = floatBitsToUint(f[k]);
-        if (type == 5u) h[k] = min(x, 0xffffu);
-        else if (type == 6u) h[k] = uint(clamp(int(x), -32768, 32767)) & 0xffffu;
-        else h[k] = packHalf2x16(vec2(f[k], 0.0)) & 0xffffu;
-    }
-    return uvec2(h.x | (h.y << 16), h.z | (h.w << 16));
+    // (fmtline1: straight code; a component beyond n is 0)
+    uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+    if (n > 0u) h0 = buf_fmt_d16(f.x, type);
+    if (n > 1u) h1 = buf_fmt_d16(f.y, type);
+    if (n > 2u) h2 = buf_fmt_d16(f.z, type);
+    if (n > 3u) h3 = buf_fmt_d16(f.w, type);
+    return uvec2(h0 | (h1 << 16), h2 | (h3 << 16));
 }
 
 // ---------------------------------------------------------------- float helpers with GCN semantics
@@ -917,7 +1055,9 @@ float med3(float a, float b, float c) {
     float x = mix(a, b, a_is_max);
     float y = mix(b, c, a_is_max || b_is_max);
     float median = fmax_gcn(x, y);
-    return mix(median, min3, isnan(a) || isnan(b) || isnan(c));
+    bool nan_a_ = isnan(a), nan_b_ = isnan(b), nan_c_ = isnan(c);
+    bool nan_ab_ = nan_a_ || nan_b_;
+    return mix(median, min3, nan_ab_ || nan_c_);
 }
 float rcp_f32(float x) { return 1.0 / flush_denorm(x); }           // v_rcp_f32 (EmitFPRecip32)
 float rcp_iflag_f32(float x) { return 1.0 / x; }                   // v_rcp_iflag_f32 (EmitFPRecipIFlag32): no flush
@@ -927,8 +1067,11 @@ float log2_f32(float x) { return log2(flush_denorm(x)); }          // v_log_f32 
 // buffer_atomic_fmin / fmax (EmitFloatAtomicReplacement): the new value replaces the old one when neither is a NaN,
 // not both are zeros, and its key in the total order of the bits is below (min) / above (max) the old one's
 uint fatomic_key(uint b) { return mix(b ^ 0x80000000u, ~b, (b & 0x80000000u) != 0u); }
-bool fatomic_unordered(uint old, uint src) {
-    return (src & 0x7fffffffu) > 0x7f800000u || (old & 0x7fffffffu) > 0x7f800000u || ((src | old) & 0x7fffffffu) == 0u;
+FRED_HELPERSbool fatomic_unordered(uint old, uint src) {
+    bool nan_src_ = (src & 0x7fffffffu) > 0x7f800000u, nan_old_ = (old & 0x7fffffffu) > 0x7f800000u;
+    bool zeros_ = ((src | old) & 0x7fffffffu) == 0u;
+    bool nan_ = nan_src_ || nan_old_;
+    return nan_ || zeros_;
 }
 uint fatomic_min(uint old, uint src) { bool lt = fatomic_key(src) < fatomic_key(old); return mix(old, src, !fatomic_unordered(old, src) && lt); }
 uint fatomic_max(uint old, uint src) { bool gt = fatomic_key(src) > fatomic_key(old); return mix(old, src, !fatomic_unordered(old, src) && gt); }
@@ -1002,7 +1145,11 @@ int cvt_flr_i32_f32(float x) { return cvt_i32_f32(floor(x)); }
 // bitfield extract with GCN's operands (offset and width masked to 5 bits; width 0 -> 0)
 uint bfe_u32(uint a, uint o, uint w) {
     o &= 31u; w &= 31u;
-    return w == 0u ? 0u : (o + w < 32u ? bitfieldExtract(a, int(o), int(w)) : a >> o);
+    bool inside_ = o + w < 32u;
+    uint width_ = mix(0u, w, inside_);     // (the field is only asked for when it lies inside the 32 bits)
+    uint field_ = bitfieldExtract(a, int(o), int(width_)), top_ = a >> o;
+    uint x_ = mix(top_, field_, inside_);
+    return mix(x_, 0u, w == 0u);
 }
 // s_bfe_u64: src1 [5:0] offset, [22:16] width
 uint64_t bfe_u64(uint64_t a, uint c) {
@@ -1012,7 +1159,11 @@ uint64_t bfe_u64(uint64_t a, uint c) {
 }
 uint bfe_i32(uint a, uint o, uint w) {
     o &= 31u; w &= 31u;
-    return w == 0u ? 0u : uint(o + w < 32u ? bitfieldExtract(int(a), int(o), int(w)) : int(a) >> o);
+    bool inside_ = o + w < 32u;
+    uint width_ = mix(0u, w, inside_);
+    int field_ = bitfieldExtract(int(a), int(o), int(width_)), top_ = int(a) >> o;
+    int x_ = mix(top_, field_, inside_);
+    return mix(uint(x_), 0u, w == 0u);
 }
 // cube map helpers (v_cubeid / sc / tc / ma): the major axis is z, then y, then x
 float cube_id(float x, float y, float z) {
@@ -1037,11 +1188,16 @@ uint cube_layer(uint guest) { return guest - ((guest >> 3) << 1); }
 uint f2h_rtz(float f) {
     uint x = floatBitsToUint(f);
     uint sign = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = x & 0x7fffffu;
-    if (e == 0xffu) return sign | 0x7c00u | (m != 0u ? 0x200u | (m >> 13) : 0u);
     int ue = int(e) - 112;
-    if (ue >= 31) return sign | 0x7bffu;
-    if (ue <= 0) return ue < -10 ? sign : sign | ((m | 0x800000u) >> uint(14 - ue));
-    return sign | (uint(ue) << 10) | (m >> 13);
+    uint payload_ = 0x200u | (m >> 13);
+    uint special_ = sign | 0x7c00u | mix(0u, payload_, m != 0u);
+    uint big_ = sign | 0x7bffu;
+    uint shift_ = uint(clamp(14 - ue, 0, 31));          // 14 .. 24 where it is used (-10 <= ue <= 0)
+    uint denormal_ = sign | ((m | 0x800000u) >> shift_);
+    uint small_ = mix(denormal_, sign, ue < -10);
+    uint normal_ = sign | (uint(ue) << 10) | (m >> 13);
+    uint finite_ = mix(mix(normal_, small_, ue <= 0), big_, ue >= 31);
+    return mix(finite_, special_, e == 0xffu);
 }
 // Kyty's sRGB decode of a texel (spirvEmitterImage.cpp DecodeSrgb)
 vec4 srgb_decode(vec4 v) {
@@ -1053,13 +1209,19 @@ vec4 srgb_decode(vec4 v) {
 bool cmp_class(float x, uint mask) {
     uint bits = floatBitsToUint(x);
     uint neg = bits >> 31, e = (bits >> 23) & 0xffu, m = bits & 0x7fffffu;
-    uint nan = (m & 0x400000u) != 0u ? 1u : 0u;
-    uint special = m != 0u ? nan : (neg != 0u ? 2u : 9u);
-    uint zero = m == 0u ? (neg != 0u ? 5u : 6u) : (neg != 0u ? 4u : 7u);
-    uint cls = e == 0xffu ? special : (e == 0u ? zero : (neg != 0u ? 3u : 8u));
+    bool neg_ = neg != 0u;                 // (selhelp2: selects, no branch)
+    uint nan = mix(0u, 1u, (m & 0x400000u) != 0u);
+    uint inf_ = mix(9u, 2u, neg_), zero_ = mix(6u, 5u, neg_), denormal_ = mix(7u, 4u, neg_), normal_ = mix(8u, 3u, neg_);
+    uint special = mix(inf_, nan, m != 0u);
+    uint zero = mix(denormal_, zero_, m == 0u);
+    uint small_ = mix(normal_, zero, e == 0u);
+    uint cls = mix(small_, special, e == 0xffu);
     return ((mask >> cls) & 1u) != 0u;
 }
-bool lane_bit(uint lo, uint hi, uint lane) { return ((lane < 32u ? lo >> lane : hi >> (lane - 32u)) & 1u) != 0u; }
+bool lane_bit(uint lo, uint hi, uint lane) {
+    uint low_ = lo >> (lane & 31u), high_ = hi >> (lane & 31u);      // lane - 32 = lane & 31 for lanes 32 .. 63
+    return (mix(high_, low_, lane < 32u) & 1u) != 0u;
+}
 // a 64-bit lane mask held as a value -> the thread's two bits
 uint lane_bits2(uint lo, uint hi) {
     return ((lane_bit(lo, hi, LANE0) ? 1u : 0u) | (lane_bit(lo, hi, LANE1) ? 2u : 0u)) & LMASK;
@@ -1171,6 +1333,9 @@ uint permlanex16_ff(uint x) { return subgroupShuffle(x, gl_SubgroupInvocationID 
         'LMASK_BITS', '1u' if graphics or lanes == 1 else '3u')
     if lanes == 1 and not graphics:
         text = text.replace('HOST_THREADS', str(threads))
+    # the wave reduction of v_min_f32 / v_max_f32 by keys (fred1): needs the subgroup arithmetic, so in that
+    # mode only
+    text = text.replace('FRED_HELPERS', FRED_HELPERS if lanes == 1 and not graphics else '')
     # subgroup reductions: only the one-lane-per-thread compute mode lowers wave reductions to them
     text = text.replace('ARITHMETIC_EXTENSION', '#extension GL_KHR_shader_subgroup_arithmetic : require\n'
                         if lanes == 1 and not graphics else '')
@@ -1181,3 +1346,6 @@ uint permlanex16_ff(uint x) { return subgroupShuffle(x, gl_SubgroupInvocationID 
         probes = False
     return text.replace('PROBES_ON', '1' if probes else '0').replace('SOFT_SIN_ON', '1' if os.environ.get('SHADER_SR_SOFT_SIN') else '0').replace('NO_HANDSHAKE_ON', '1' if os.environ.get('SHADER_SR_NO_HANDSHAKE') else '0').replace('HOST_THREADS', str(threads // 2 if threads >= 64 else 32)).replace('THREADS', str(threads)).replace('LDS_DWORDS', str(lds_dwords)).replace(
         'NVGPR', str(nvgpr)).replace('FORMAT_TABLE', ', '.join('%du' % v for v in format_table()))
+
+
+FRED_HELPERS = "// the wave reduction of v_min_f32 / v_max_f32 over this subgroup's lanes by the instruction's own pairwise rule: a\n// NaN loses against a number, -0 is below +0 (a float subgroupMin / subgroupMax leaves both to the implementation).\n// Keys: unsigned, in float order; real keys lie in [0x007fffff, 0xff800000], so 0 and 0xffffffff are free for NaN.\nuint fred_unkey(uint k) { return mix(~k, k ^ 0x80000000u, k >= 0x80000000u); }\nuint fred_min(uint b) {\n    uint k = subgroupMin(mix(fatomic_key(b), 0xffffffffu, (b & 0x7fffffffu) > 0x7f800000u));\n    return mix(fred_unkey(k), 0x7fc00000u, k == 0xffffffffu);\n}\nuint fred_max(uint b) {\n    uint k = subgroupMax(mix(fatomic_key(b), 0u, (b & 0x7fffffffu) > 0x7f800000u));\n    return mix(fred_unkey(k), 0x7fc00000u, k == 0u);\n}\n"

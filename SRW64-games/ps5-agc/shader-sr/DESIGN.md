@@ -489,6 +489,45 @@ more often than not. "Clean at n" means no difference was seen in n sampled disp
 A check result holds for the BYTES that were compared; a change of the translator or of the build that alters a
 module's bytes puts it back in the queue.
 
+### Later fixes, each found by the in-game compare or by a check that followed it
+
+- **Kinds at joins.** A scalar register can hold a number on one path and a lane mask (the thread's own bit) on
+  another. Where such paths meet and the merged value is read, the number gets the lane-mask form at its
+  definition, and a reader that wants the number takes it from the wave's ballot. Scalar-memory offsets are always
+  read as numbers this way: one program used the condition register for a record offset inside a loop where it
+  also held a mask, and fetched its descriptors from record 0.
+- **16-bit floats as the emulator marks them.** Every native f16 add, subtract, multiply and fma carries
+  NoContraction, the module declares SignedZeroInfNanPreserve for 16 bits, and f16 operands are reinterpreted bits
+  (no conversion through f32). Packed f16 vector instructions follow the emulator's lowering.
+- **NaN lanes in float min / max reductions.** The hardware's v_min / v_max drop a NaN operand; a reduction across
+  lanes must do the same (some programs keep dead elements as NaN and rely on it).
+- **Formatted loads and stores as straight code** (no per-component loops, no local arrays), helpers built from
+  selects instead of branches (GLSL `a ? b : c` and `a && b` with non-trivial operands compile to branch + phi),
+  one helper per component count, and a per-thread cache of the last two pages of the by-address page table.
+- **One descriptor loaded at two places.** The emulator keeps a buffer per load place of its static walk, so a
+  descriptor the program loads twice from the same address is two buffers of the record with equal register
+  values. An access takes the buffer whose first use read its descriptor from the same load instructions.
+
+## Loops whose lanes do not talk (`perlane.py`)
+
+In exact wave mode every wave operation is an exchange through shared memory with a workgroup barrier. A wave loop
+whose round only asks "is any lane still in?" (a search over a list in which every lane looks for its own first
+hit) pays several exchanges per round although its lanes never exchange data. `perlane.py` (a pass on the GLSL text
+before glslc; the header lists its obligations) runs such named loops per lane: every thread runs its own copy while
+its own exec bit is set, all statements unchanged. Measured on two search-heavy programs: only 6-11 % faster - the
+barriers were not the cost; the round's dependent loads were (an index load by guest address, then the loads that
+depend on it), the same entry for every lane. The second part of the pass computes those round-uniform values for a
+chunk of rounds in parallel into a small shared table and lets each lane walk the table: about 8x faster per
+dispatch, bit-exact in the in-game compare.
+
+A lesson from measuring it: the emulator compiles a pipeline in two stages, a quick build first and the driver's full
+compile in the background. For these large translated modules the full compile took 9-12 minutes, so every frame
+measurement taken in a short run measured the quick build - and lost frame time (first with the whole list in a 36 KiB
+table, then with chunks of 64 rounds in 2.3 KiB, about the emulator module's own shared memory; the chunked form was
+kept). Swapping the emulator's own SPIR-V through the same path cost nothing (it was cached). With the full pipeline
+cached the chunked form gained 1.45 ms per frame. So a new module gets its full pipeline compiled and cached (one run
+that compiles it in place) before any timing.
+
 ## Order
 
 1. The cloth solver's 64-thread variant (one wave, no barriers): translator core, lane-local and wave-coupled

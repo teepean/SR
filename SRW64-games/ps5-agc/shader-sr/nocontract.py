@@ -30,6 +30,7 @@ DECORATION_NO_CONTRACTION = 42
 TYPE_OPS = set(range(19, 40)) | {322, 327, 4456, 5341}
 ANNOTATION_OPS = {71, 72, 73, 74, 75, 332, 5632, 5633}   # OpDecorate, OpMemberDecorate, groups, DecorateId, ...
 OP_FMUL, OP_FADD, OP_FSUB, OP_FNEGATE, OP_BITCAST, OP_SELECT, OP_COPY, OP_PHI = 133, 129, 131, 127, 124, 169, 83, 245
+OP_FDIV = 136
 
 
 def name_of(inst):
@@ -49,6 +50,7 @@ def main():
         insts.append(body[i:i + count])
         i += count
     decorated, glsl, renamed, floats, rewrites = set(), None, set(), set(), 0
+    halves, doubles = set(), set()          # f16 types (scalar and vectors of them), f64 scalar (f16forms1)
     for inst in insts:
         op = inst[0] & 0xffff
         if op == OP_DECORATE and len(inst) >= 3 and inst[2] == DECORATION_NO_CONTRACTION:
@@ -59,6 +61,12 @@ def main():
             renamed.add(inst[1])
         elif op == 22 and inst[2] == 32:                            # OpTypeFloat 32
             floats.add(inst[1])
+        elif op == 22 and inst[2] == 16:                            # OpTypeFloat 16
+            halves.add(inst[1])
+        elif op == 22 and inst[2] == 64:                            # OpTypeFloat 64
+            doubles.add(inst[1])
+        elif op == 23 and inst[2] in halves:                        # OpTypeVector of f16
+            halves.add(inst[1])
     targets = []
     if prepare:
         inside = False
@@ -93,6 +101,14 @@ def main():
             elif op == 12 and glsl is not None and len(inst) >= 5 and inst[3] == glsl and inst[4] == 50 and \
                     inst[2] not in decorated:                      # Fma
                 targets.append(inst[2])
+            elif op in (OP_FADD, OP_FSUB, OP_FMUL) and inst[1] in halves and inst[2] not in decorated:
+                # 16-bit: every native add / subtract / multiply (the emulator's HalfOperation / PackedF16Operation)
+                targets.append(inst[2])
+            elif (op in (OP_FMUL, OP_FDIV) or (op == 12 and len(inst) >= 5 and inst[3] == glsl and inst[4] != 59)) and \
+                    inst[1] in doubles and inst[2] not in decorated:
+                # 64-bit: every multiply, division and extended instruction (the emulator's EmitNative); not
+                # PackDouble2x32 (59), which only moves bits here (the emulator keeps doubles as two words)
+                targets.append(inst[2])
         at = None
         for k, inst in enumerate(insts):
             op = inst[0] & 0xffff
@@ -110,7 +126,7 @@ def main():
     if prepare:
         print('%s: %d NClamp / NMin / NMax' % (args[1], rewrites))
     else:
-        print('%s: NoContraction on %d adds / subtracts of a product and Fma (%d already marked)' % (
+        print('%s: NoContraction on %d adds / subtracts of a product, Fma, f16 and f64 arithmetic (%d already marked)' % (
             args[1], len(targets), len(decorated)))
 
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# spvfloat.py <in.spv> <out.spv> - add "SignedZeroInfNanPreserve 32" to a module's entry points.
+# spvfloat.py <in.spv> <out.spv> - add "SignedZeroInfNanPreserve 32" to a module's entry points (and the same for 16
+# and 64 bits when the module has floats of that width: the emulator's module carries the mode for each width it uses).
 #
 # Guest code computes with infinities and NaNs on purpose (0x7f800000 * |x| with clamp = "x != 0", min / max that
 # drop a NaN operand, compares against +-inf). GLSL has no way to ask for IEEE behaviour, and without the execution
@@ -40,6 +41,7 @@ def patch(words):
         raise ValueError('not a SPIR-V module')
     out = list(words[:5])
     i, entries, last_cap_end, last_entry_end, has_cap, has_mode = 5, [], 5, None, False, set()
+    widths = [32]          # the float widths the mode is asked for: 32 always, 16 / 64 when the module has the type
     insts = []
     while i < len(words):
         n, op = words[i] >> 16, words[i] & 0xffff
@@ -57,7 +59,9 @@ def patch(words):
         elif op == OP_EXECUTION_MODE:
             last_entry_end = k + 1
             if w[2] == MODE_SZINP:
-                has_mode.add(w[1])
+                has_mode.add((w[1], w[3]))
+        elif op == 22 and w[2] in (16, 64) and w[2] not in widths:       # OpTypeFloat 16 / 64 (f16forms1)
+            widths.append(w[2])
     result = []
     for k, (op, w) in enumerate(insts):
         if k == last_cap_end and not has_cap:
@@ -67,8 +71,9 @@ def patch(words):
                 result.append([(2 << 16) | OP_CAPABILITY, cap])
         if k == last_entry_end:
             for e in entries:
-                if e not in has_mode:
-                    result.append([(4 << 16) | OP_EXECUTION_MODE, e, MODE_SZINP, 32])
+                for width in widths:
+                    if (e, width) not in has_mode:
+                        result.append([(4 << 16) | OP_EXECUTION_MODE, e, MODE_SZINP, width])
         result.append(list(w))
     for w in result:
         out.extend(w)

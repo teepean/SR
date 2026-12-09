@@ -62,6 +62,15 @@ class KindMap(dict):
         return v
 
 
+class KindRestart(Exception):
+    """pass 1 found numbers that meet a lane mask at a join: translate again with those definitions turned into
+    the mask form (coerce: set of (instruction offset, even SGPR index))"""
+
+    def __init__(self, coerce):
+        Exception.__init__(self, 'kind restart')
+        self.coerce = set(coerce)
+
+
 class Translator:
     def __init__(self, insts, threads, lds_bytes, user_sgprs, tgid_sgpr):
         self.insts = insts
@@ -739,6 +748,40 @@ class Translator:
     def f16_modified(self, inst):
         return bool(inst.mods.get('clamp') or 'mul' in inst.mods or 'div' in inst.mods)
 
+    def pk_bits(self, o, inst, k):
+        """a packed operand as the 32 bits the emulator's ReadPackedF16 builds (pkvec1): the half op_sel picks in the
+        low lane, the half op_sel_hi picks in the high lane; neg_lo / neg_hi flip the sign BITS"""
+        op_sel = inst.mod_list('op_sel')
+        op_sel_hi = inst.mod_list('op_sel_hi') if 'op_sel_hi' in inst.mods else [1, 1, 1]
+        lo = op_sel[k] if k < len(op_sel) else 0
+        hi = op_sel_hi[k] if k < len(op_sel_hi) else 1
+        neg_lo, neg_hi = inst.mod_list('neg_lo'), inst.mod_list('neg_hi')
+        sign = (0x8000 if (neg_lo[k] if k < len(neg_lo) else 0) else 0) | \
+               (0x80000000 if (neg_hi[k] if k < len(neg_hi) else 0) else 0)
+        if o.kind == 'const':
+            w = const16_word(o)
+            bits = ((w >> (16 if lo else 0)) & 0xffff) | (((w >> (16 if hi else 0)) & 0xffff) << 16)
+            return '0x%08xu' % (bits ^ sign)
+        raw = self.src_u32(o)
+        if lo and not hi:
+            e = '((%s >> 16) | (%s << 16))' % (raw, raw)
+        elif not lo and not hi:
+            e = 'bitfieldInsert(%s, %s, 16, 16)' % (raw, raw)
+        elif lo and hi:
+            e = 'bitfieldInsert(%s, (%s >> 16), 0, 16)' % (raw, raw)
+        else:
+            e = raw
+        return '(%s ^ 0x%08xu)' % (e, sign) if sign else e
+
+    def pk_native(self, inst, d, operands, fmt, quiet_snan=False):
+        """the native packed operation: one f16vec2 instruction on the operands' bits (the emulator's
+        PackedF16Operation); for min / max the emulator's QuietPackedSnan behind it"""
+        bits = [self.pk_bits(o, inst, k) for k, o in enumerate(operands)]
+        result = 'packFloat2x16(%s)' % (fmt % tuple('unpackFloat2x16(%s)' % b for b in bits))
+        if quiet_snan:
+            result = 'pk_quiet_snan(%s, %s, %s)' % (bits[0], bits[1], result)
+        self.write_v_u32(inst, d, result)
+
     def f32_modifiers(self, inst, e):
         """the result modifiers of an f32 expression (the emulator's ApplyF32ResultModifiers)"""
         if 'mul' in inst.mods:
@@ -760,11 +803,15 @@ class Translator:
 
     def op_v_pk_fma_f16(self, inst):
         d, a, c, e = inst.ops
+        if not self.f16_modified(inst):
+            return self.pk_native(inst, d, (a, c, e), 'fma(%s, %s, %s)')
         lanes = [tuple(self.pk_operand(o, inst, k, lane) for k, o in enumerate((a, c, e))) for lane in (0, 1)]
         self.pk_result(inst, d, lanes, 'fma(%s, %s, %s)')
 
-    def pk2(self, inst, fmt, fmt32=None):
+    def pk2(self, inst, fmt, fmt32=None, quiet_snan=False):
         d, a, c = inst.ops
+        if not self.f16_modified(inst):
+            return self.pk_native(inst, d, (a, c), fmt, quiet_snan)
         lanes = [tuple(self.pk_operand(o, inst, k, lane) for k, o in enumerate((a, c))) for lane in (0, 1)]
         self.pk_result(inst, d, lanes, fmt, fmt32)
 
@@ -775,10 +822,10 @@ class Translator:
         self.pk2(inst, '(%s + %s)')
 
     def op_v_pk_min_f16(self, inst):
-        self.pk2(inst, 'nmin_f16(%s, %s)', 'fmin_gcn(%s, %s)')
+        self.pk2(inst, 'nmin_f16(%s, %s)', 'fmin_gcn(%s, %s)', quiet_snan=True)
 
     def op_v_pk_max_f16(self, inst):
-        self.pk2(inst, 'nmax_f16(%s, %s)', 'fmax_gcn(%s, %s)')
+        self.pk2(inst, 'nmax_f16(%s, %s)', 'fmax_gcn(%s, %s)', quiet_snan=True)
 
     def op_v_pk_fmac_f16(self, inst):
         d, a, c = inst.ops
@@ -799,13 +846,26 @@ class Translator:
     # WriteF16Lane / Write16Bits: VOP3 op_sel[dst] = high half, SDWA dst_sel / dst_unused as given, otherwise the low
     # half); a source reads the half SDWA src_sel or VOP3 op_sel picks. Kyty computes add / sub / mul / min / max / fma
     # natively in f16 (without clamp / omod), the others in f32 rounded to f16 once
-    def f16_src(self, inst, k):
+    def f16_src(self, inst, k, native=False):
         o = inst.ops[1 + k]
         if inst.encoding == 'sdwa':
             half = 1 if inst.mods.get('src%d_sel' % k, 'DWORD') == 'WORD_1' else 0
         else:
             half = inst.mod_list('op_sel', 4)[k] if 'op_sel' in inst.mods else 0
-        return self.f16_operand(o, half, inst)
+        return self.f16_native_operand(o, half) if native else self.f16_operand(o, half, inst)
+
+    def f16_native_operand(self, o, half):
+        """operand of a NATIVE f16 operation, a float16_t: the 16 bits as they are (the emulator's ReadF16Lane: a
+        bitcast of the word, no way through f32), abs / neg on the f16 value (f16forms1)"""
+        if o.kind == 'const':
+            e = 'uint16BitsToHalf(uint16_t(0x%04xu))' % ((const16_word(o) >> (16 * (1 if half else 0))) & 0xffff)
+        else:
+            e = 'unpackFloat2x16(%s).%s' % (self.src_u32(o), 'y' if half else 'x')
+        if o.abs:
+            e = 'abs(%s)' % e
+        if o.neg:
+            e = '(-%s)' % e
+        return e
 
     def write_f16(self, inst, d, nsrc, expr16=None, expr32=None):
         """expr16: a float16_t expression (native f16 math); expr32: a float expression rounded to f16 once"""
@@ -830,14 +890,17 @@ class Translator:
 
     def f16_native2(self, inst, fmt, reverse=False, fmt32=None):
         d = inst.ops[0]
-        a, c = self.f16_src(inst, 0), self.f16_src(inst, 1)
-        if reverse:
-            a, c = c, a
         if self.f16_modified(inst):
             # not native in the emulator (Float16Binary): the operation in f32, the modifiers, one conversion
+            a, c = self.f16_src(inst, 0), self.f16_src(inst, 1)
+            if reverse:
+                a, c = c, a
             self.write_f16(inst, d, 2, expr32=(fmt32 or fmt) % (a, c))
         else:
-            self.write_f16(inst, d, 2, expr16=fmt % ('float16_t(%s)' % a, 'float16_t(%s)' % c))
+            a, c = self.f16_src(inst, 0, native=True), self.f16_src(inst, 1, native=True)
+            if reverse:
+                a, c = c, a
+            self.write_f16(inst, d, 2, expr16=fmt % (a, c))
 
     def op_v_add_f16(self, inst):
         self.f16_native2(inst, '(%s + %s)')
@@ -857,19 +920,23 @@ class Translator:
     def op_v_max_f16(self, inst):
         self.f16_native2(inst, 'nmax_f16(%s, %s)', fmt32='fmax_gcn(%s, %s)')
 
-    def f16_fma(self, inst, nsrc, s):
-        """s: three float operand expressions"""
+    def f16_fma(self, inst, nsrc, s, s16):
+        """s: three float operand expressions (the f32 route, with a result modifier); s16: the same as float16_t
+        (native)"""
         d = inst.ops[0]
         if self.f16_modified(inst):
             self.write_f16(inst, d, nsrc, expr32='fma(%s, %s, %s)' % tuple(s))
         else:
-            self.write_f16(inst, d, nsrc, expr16='fma(%s, %s, %s)' % tuple('float16_t(%s)' % x for x in s))
+            self.write_f16(inst, d, nsrc, expr16='fma(%s, %s, %s)' % tuple(s16))
 
     def op_v_fma_f16(self, inst):
-        self.f16_fma(inst, 3, [self.f16_src(inst, k) for k in range(3)])
+        self.f16_fma(inst, 3, [self.f16_src(inst, k) for k in range(3)],
+                     [self.f16_src(inst, k, native=True) for k in range(3)])
 
     def op_v_fmac_f16(self, inst):
-        self.f16_fma(inst, 2, [self.f16_src(inst, 0), self.f16_src(inst, 1), 'unpackHalf2x16(%s).x' % self.reg(inst.ops[0])])
+        acc = self.reg(inst.ops[0])
+        self.f16_fma(inst, 2, [self.f16_src(inst, 0), self.f16_src(inst, 1), 'unpackHalf2x16(%s).x' % acc],
+                     [self.f16_src(inst, 0, native=True), self.f16_src(inst, 1, native=True), 'unpackFloat2x16(%s).x' % acc])
 
     def op_v_max3_f16(self, inst):
         s = [self.f16_src(inst, k) for k in range(3)]
@@ -2276,7 +2343,7 @@ class Translator:
             # a table indexed at run time: by guest address through the module's page table, as the emulator's
             # module reads it (spirvEmitterMemory.cpp GuestAddress, a scalar address load: the base's low word, the
             # offset register and the constant each lose their two low bits; one load per dword)
-            o = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.reg(off))
+            o = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.sval(off))
             stmts = ['uint64_t a_ = packUint2x32(uvec2(%s & ~3u, %s)) + uint64_t(%s & ~3u);' % (pointer[0], pointer[1], o)]
             for k in range(d.count):
                 c = (imm + 4 * k) & 0xfffffffc
@@ -2343,7 +2410,7 @@ class Translator:
         elif off.kind == 'const':
             offset = '%dul' % (off.value + imm)
         else:
-            offset = '(uint64_t(%s) + %dul)' % (self.reg(off), imm)
+            offset = '(uint64_t(%s) + %dul)' % (self.sval(off), imm)
         addr = 'packUint2x32(uvec2(%s, %s & 0xffffu))' % (self.reg(base, 0), self.reg(base, 1))
         # one translation per load (at its first dword: a load does not cross a 16 KB page): through the snapshot
         # entry of the load's reach node (scalar_reach); a pointer the chains do not reach (loaded at a run-time
@@ -2378,7 +2445,7 @@ class Translator:
             index = '%du' % number
         else:
             number = None
-            index = '((%s >> 2) + %du)' % (self.reg(off), (imm + 4 * k) >> 2)
+            index = '((%s >> 2) + %du)' % (self.sval(off), (imm + 4 * k) >> 2)
         element = '(%s + (%s >> 2))' % (index, self.kyty.offset_expr(sb))
         storage = None
         if sb.descriptor_index >= 0:
@@ -2404,7 +2471,7 @@ class Translator:
                     self.heap_keys = {}
                 self.heap_keys[inst.off] = imm + (off.value if off.kind == 'const' else 0)
                 if off.kind == 'reg':
-                    self.emit('TKEY_%x = %s & ~3u;' % (inst.off, self.reg(off)))
+                    self.emit('TKEY_%x = %s & ~3u;' % (inst.off, self.sval(off)))
             # the emulator flattens constant-offset loads through a descriptor like the s_loads
             node = self.sload_node.get(inst.off)
             base_address = self.kyty_bases[node] if node is not None and node < len(self.kyty_bases) else None
@@ -2429,7 +2496,7 @@ class Translator:
                 # the program takes from the table needs no value (the accesses through that V# name their buffer),
                 # unless the plan mirrors it in the flattened block
                 sb = bm.source[inst.off]
-                soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.reg(off))
+                soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.sval(off))
                 stmts, reads = [], False
                 for k in range(d.count):
                     word = bm.words.get((inst.off, k))
@@ -2457,7 +2524,7 @@ class Translator:
                 # the V# is four run-time numbers and names no buffer of the record: by guest address, as the
                 # emulator's module reads it (LoadIndirectScalarBuffer); a dword the plan flattens comes from there
                 w = [self.reg(vs, k) for k in range(3)]
-                soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.reg(off))
+                soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.sval(off))
                 stmts = []
                 for k in range(d.count):
                     if slots[k] is not None:
@@ -2486,7 +2553,7 @@ class Translator:
                     # uniform index): record 0 at the byte offset, read through the buffer's handle like a lane load
                     # (the handle's words from the record, not from the V#'s registers)
                     sb = found[0]
-                    soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.reg(off))
+                    soff = '0u' if off.kind == 'null' else ('%du' % off.value if off.kind == 'const' else self.sval(off))
                     self.emit('{ BufAddr ba_ = buf_addr(%s, 0u, %s + %du); %s }' % (
                         ', '.join(self.kyty.handle_word(sb, k) for k in range(4)), soff, imm,
                         ' '.join('%s = buf_load32(ba_, %d);' % (self.reg(d, k), 4 * k) for k in range(d.count))))
@@ -2516,7 +2583,7 @@ class Translator:
         elif off.kind == 'const':
             soff = '%du' % off.value
         else:
-            soff = self.reg(off)
+            soff = self.sval(off)
         w = [self.reg(vs, k) for k in range(4)]
         # the buffer's size in bytes: num_records, times the stride when there is one (a constant buffer V# with a
         # stride counts elements)
@@ -2593,6 +2660,10 @@ class Translator:
                 if tb is None:
                     self.unknown['buffer access through a V# the program also reads as numbers, with no first use '
                                  'that names its buffer'] += 1
+        if tb is None and self.kyty is not None and getattr(self, 'kbufmap', None) is not None:
+            # one descriptor loaded at several places: the buffer of this access's load place (srcpick1); the handle
+            # its registers got at the load names the descriptor's first buffer only
+            tb = self.kbufmap.picked.get(inst.off)
         if tb is not None:
             # a V# the program loaded from a table: the record's buffer of this access (kyty_if.BufferMap)
             w = [self.kyty.handle_word(tb, k) for k in range(4)]
@@ -4276,7 +4347,7 @@ def t_transfer(code, state, entry):
     return new
 
 
-X_WAVE_WORDS = ('wave_', 'subgroup', 'barrier(', 'memoryBarrier', 'LDS[', 'lds_', 'readfirst', 'XS[')
+X_WAVE_WORDS = ('wave_', 'subgroup', 'fred_', 'barrier(', 'memoryBarrier', 'LDS[', 'lds_', 'readfirst', 'XS[')
 
 
 def lane_local_regions(tr, insts, st, lines_of, lane_branch):
@@ -4538,7 +4609,7 @@ def lane_local_regions(tr, insts, st, lines_of, lane_branch):
 
 
 BALLOT_CALL = re.compile(r'wave_ballot2\(\(\(?(EXM|s\d+)(?: & LMASK\))? & 1u\) != 0u, \(\(?(?:EXM|s\d+)(?: & LMASK\))? & 2u\) != 0u\)')
-HALVES_LINE = re.compile(r'^(\s*)(v\d+_0 = floatBitsToUint\(subgroupM(?:in|ax)\(uintBitsToFloat\(v\d+_0\)\)\);) '
+HALVES_LINE = re.compile(r'^(\s*)(v\d+_0 = fred_m(?:in|ax)\(v\d+_0\);) '
                          r'(HV_[0-9a-f]+) = wave_halves\((v\d+_0)\);')
 P_SAVEEXEC = re.compile(r'^\{ uint old_ = EXM; (?:uint src_ = [^;]+; )?(s\d+) = old_; s\d+ = 0u; EXM = ')
 P_MOVS = re.compile(r'^(s\d+) = EXM; s\d+ = 0u;$')
@@ -6045,7 +6116,7 @@ def one_block(text, head):
     return False
 
 
-REDUCTIONS = {'v_min_f32': 'subgroupMin', 'v_max_f32': 'subgroupMax'}
+REDUCTIONS = {'v_min_f32': 'fred_min', 'v_max_f32': 'fred_max'}     # by keys, the instruction's NaN / zero rule
 
 
 def reduction_idioms(tr, insts, st, per_inst, ekt):
@@ -6131,13 +6202,13 @@ def reduction_idioms(tr, insts, st, per_inst, ekt):
             # exact: each half reduces, the two results cross the halves once; lane 31 is the lower half's, 63 the upper's
             hv = 'HV_%x' % insts[comb].off
             tr.exact_decls.append('    uvec2 %s = uvec2(0u);' % hv)
-            per_inst[comb] = [('v%d_0 = floatBitsToUint(%s(uintBitsToFloat(v%d_0))); %s = wave_halves(v%d_0);  '
+            per_inst[comb] = [('v%d_0 = %s(v%d_0); %s = wave_halves(v%d_0);  '
                                '// reduction over each half of the wave' % (r, REDUCTIONS[i.base], r, hv, r), False, None)]
             for q in reads:
                 per_inst[q] = [('s%d = %s.%s;' % (insts[q].ops[0].first, hv, 'x' if insts[q].ops[2].value == 31 else 'y'),
                                 False, None)]
         else:
-            per_inst[comb] = [('v%d_0 = floatBitsToUint(%s(uintBitsToFloat(v%d_0)));  // reduction over the subgroup' % (
+            per_inst[comb] = [('v%d_0 = %s(v%d_0);  // reduction over the subgroup' % (
                 r, REDUCTIONS[i.base], r), False, 0)]
             for q in reads:
                 per_inst[q] = [('s%d = v%d_0;' % (insts[q].ops[0].first, r), False, None)]
@@ -6156,7 +6227,7 @@ def innermost_end_outer(stack):
 
 
 def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=False, resources=None, shape=None,
-                     tidig=0, stage='cs', gfx_if=None, kyty=None, tgid=(1, 0, 0), lanes=2):
+                     tidig=0, stage='cs', gfx_if=None, kyty=None, tgid=(1, 0, 0), lanes=2, kind_coerce=()):
     insts = gcnisa.decode(path)
     if stage != 'cs':
         # graphics: the user SGPRs follow the stage's system SGPRs (s[base, base + count)); the analyses see them all
@@ -6164,6 +6235,7 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
         user_sgprs = gfx_if.user_data_base + user_sgprs
         lds_bytes = 4
     tr = Translator(insts, threads, lds_bytes, user_sgprs, tgid_sgpr)
+    tr.kind_coerce, tr.kind_wanted = set(kind_coerce), set()
     tr.vgpr_limit = max([o.first + o.count for i in insts for o in i.ops if o.kind == 'reg' and o.file == 'v'] + [1])
     if stage != 'cs':
         tr.stage, tr.halves, tr.gfx = stage, (0,), gfx_if
@@ -6291,6 +6363,7 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
             flow_pred[t_].append(k_)
     kind_in, kind_out = [None] * len(insts), [None] * len(insts)
     kind_entry = dict(tr.mask_kind)
+    reach_out = [None] * len(insts)        # per instruction: SGPR pair -> the definitions (indices) that reach its end
 
     def kind_class(state, r_):
         v_ = state.get(r_)
@@ -6304,6 +6377,11 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
             states = [kind_entry]
         elif not states:
             states = [kind_out[k - 1]]      # reached only from below (or not at all): as the code in front left it
+        from_ = [p_ for p_ in flow_pred[k] if p_ < k and kind_out[p_] is not None] or ([k - 1] if k else [])
+        reach = {}
+        for p_ in from_:
+            for r_, defs_ in reach_out[p_].items():
+                reach[r_] = reach.get(r_, frozenset()) | defs_
         merged = {}
         for r_ in set().union(*states):
             kinds = set(kind_class(x_, r_) for x_ in states)
@@ -6311,6 +6389,12 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
                 # the paths disagree. A register nothing reads before it is written again may be anything
                 live = tr.sgpr_read_later(i, r_, k) or tr.sgpr_read_later(i, r_ + 1, k)
                 merged[r_] = 'conflict' if live else 'value'
+                if live and tr.exact_wave and all(r_ in reach_out[p_] for p_ in from_):
+                    # every path defines it: the number definitions can take the mask form (kindjoin1). Exact wave
+                    # mode only: there the 64 lanes of a wave hold all 64 bits of the number between them, so a
+                    # reader that wants the number back gets it from the ballot; a 32-lane wave would lose half
+                    tr.kind_wanted.update((insts[d_].off, r_) for d_ in reach[r_]
+                                          if kind_class(kind_out[d_], r_) != 'mask')
             elif 'mask' in kinds:
                 merged[r_] = 'mask'
             elif 'value' in kinds:
@@ -6322,6 +6406,19 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
             tr.uniform_branch[k] = tr.mask_kind.get(106) == 'value'
         if i.target is None and i.op != 's_endpgm':
             tr.translate(i)
+        for name_ in all_sgpr_defs(i):
+            r_ = int(name_[1:]) & ~1
+            if r_ >= 126:
+                continue
+            reach[r_] = frozenset((k,))
+            if (i.off, r_) in tr.kind_coerce and dict.get(tr.mask_kind, r_) != 'mask':
+                # a number that meets a lane mask at a join further on: into the mask form here (kindjoin1)
+                tr.used_s.add(r_)
+                tr.used_s.add(r_ + 1)
+                tr.cur.append(('s%d = lane_bits2(s%d, s%d); s%d = 0u;' % (r_, r_, r_ + 1, r_ + 1), False, None))
+                tr.mask_kind[r_] = 'mask'
+                tr.unknown_note('numbers turned into the lane mask form where their path meets a mask')
+        reach_out[k] = reach
         kind_out[k] = dict(tr.mask_kind)
         per_inst.append(tr.cur)
         if i.off in tr.ballot_uses:
@@ -6338,6 +6435,11 @@ def translate_shader(path, threads, lds_bytes, user_sgprs, tgid_sgpr, probes=Fal
                     continue
                 if tr.sgpr_read_later(i, r_, k) or tr.sgpr_read_later(i, r_ + 1, k):
                     tr.kind_conflicts.add((i.off, r_))
+    # only for a register whose disagreement something reads (kindjoin2): "live" above is the coarse test
+    read_ = set(r_ for _off, r_ in tr.kind_conflicts)
+    wanted_ = set(w_ for w_ in tr.kind_wanted if w_[1] in read_)
+    if wanted_ - tr.kind_coerce:
+        raise KindRestart(wanted_ | tr.kind_coerce)
     if tr.kind_conflicts:
         tr.unknown['a scalar register read where it is a lane mask on one path and a number on another (%s)' % ', '.join(
             's%d at 0x%x' % (r_, off_) for off_, r_ in sorted(tr.kind_conflicts)[:4])] += len(tr.kind_conflicts)
@@ -6888,7 +6990,18 @@ def embedded_fetches(insts, g):
 # half-float min / max (the emulator's EmitFPMin16 / EmitFPMax16): NMin / NMax. GLSL has neither: the build
 # (nocontract.py) turns the FMin / FMax of THESE functions into them, before the optimiser inlines them
 F16_MINMAX = ('float16_t nmin_f16(float16_t a, float16_t b) { return min(a, b); }\n'
-              'float16_t nmax_f16(float16_t a, float16_t b) { return max(a, b); }')
+              'float16_t nmax_f16(float16_t a, float16_t b) { return max(a, b); }\n'
+              '// the packed forms (pkvec1): one vector instruction; then the emulator\'s QuietPackedSnan\n'
+              'f16vec2 nmin_f16(f16vec2 a, f16vec2 b) { return min(a, b); }\n'
+              'f16vec2 nmax_f16(f16vec2 a, f16vec2 b) { return max(a, b); }\n'
+              'uint pk_quiet_lane(uint l, uint r, uint normal) {\n'
+              '    bool ls = (l & 0x7e00u) == 0x7c00u && (l & 0x01ffu) != 0u, rs = (r & 0x7e00u) == 0x7c00u && (r & 0x01ffu) != 0u;\n'
+              '    return ls ? (l | 0x0200u) : (rs ? (r | 0x0200u) : normal);\n'
+              '}\n'
+              'uint pk_quiet_snan(uint a, uint b, uint result) {\n'
+              '    return pk_quiet_lane(a & 0xffffu, b & 0xffffu, result & 0xffffu) |\n'
+              '           (pk_quiet_lane(a >> 16, b >> 16, result >> 16) << 16);\n'
+              '}')
 
 
 def graphics_shader(tr, stage, g, flags_decl, body, nvgpr, user_end):
@@ -7029,13 +7142,22 @@ def main():
         import gfx
         spv = a.gres[:-5] + '.spv'
         gfx_if = gfx.load(a.gres, spv if os.path.exists(spv) else None)
-    kyty = None
-    if a.kyty:
-        import kyty_if
-        kyty = kyty_if.Record(a.kyty)
-    glsl, tr = translate_shader(a.code, a.threads, a.lds_bytes, a.user_sgprs, a.tgid_sgpr, a.probes, a.resources,
-                                shape, a.tidig, a.stage, gfx_if, kyty, tuple(int(x) for x in a.tgid.split(',')),
-                                a.lanes)
+    kind_coerce = set()
+    for attempt in range(6):
+        kyty = None
+        if a.kyty:
+            import kyty_if
+            kyty = kyty_if.Record(a.kyty)         # a fresh record for every attempt
+        try:
+            glsl, tr = translate_shader(a.code, a.threads, a.lds_bytes, a.user_sgprs, a.tgid_sgpr, a.probes,
+                                        a.resources, shape, a.tidig, a.stage, gfx_if, kyty,
+                                        tuple(int(x) for x in a.tgid.split(',')), a.lanes, kind_coerce)
+            break
+        except KindRestart as restart:
+            # numbers that meet a lane mask at a join: again, with those definitions in the mask form
+            if attempt == 5 or restart.coerce <= kind_coerce:
+                raise
+            kind_coerce = set(restart.coerce)
     open(a.out, 'w').write(glsl)
     if a.reach_out:
         reach = tr.reach

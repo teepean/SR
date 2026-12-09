@@ -471,6 +471,7 @@ class BufferMap:
         self.multi = {}                   # access offset -> the record's buffers of its table field, when several fit
         self.addr_keys = {}               # global_load / global_store offset -> value numbers of its SGPR base pair
         self.unanchored = 0               # accesses of any kind that fit no first use
+        self.picked = {}                  # access offset -> buffer, of several with the same V# numbers (srcpick1)
         vn = {r: ('user', r) for r in range(user_sgprs)}
         keys, dests, order = {}, {}, []
 
@@ -577,7 +578,16 @@ class BufferMap:
             if candidates is not None:
                 b = pick(candidates, inst)
                 if b is None and len(candidates) > 1:
-                    self.multi[off] = list(candidates)
+                    # one descriptor loaded at several places: the emulator keeps a buffer per load place (its
+                    # descriptor sources are the loads' captures); the buffer whose first use took its V# from the
+                    # same load instructions as this access (srcpick1)
+                    mine = self.producers.get(off)
+                    same = [c for c in candidates if mine and None not in mine and self.producers.get(c.pc) == mine]
+                    b = same[0] if len(same) == 1 else (pick(same, inst) if len(same) > 1 else None)
+                    if b is not None:
+                        self.picked[off] = b
+                    else:
+                        self.multi[off] = list(candidates)
             else:
                 # no first use with these numbers: the emulator merges the uses of one table field whatever the
                 # record index, so the buffer whose first use took the same field; only when it is the only one
@@ -598,6 +608,8 @@ class BufferMap:
             produced = from_table(key)
             if produced is not None:
                 self.table[off] = b
+                if off in self.picked:
+                    continue        # the signature of such a load names two buffers: words by producers below
                 for store, sig in ((signatures, produced), (loose, relax_offsets(produced))):
                     old = store.get(sig)
                     store[sig] = b if old is None or old is b else False       # False: two buffers, not used
@@ -615,6 +627,12 @@ class BufferMap:
                     if b:
                         self.words[(off, k)] = (b, w)
                         break
+        # the words of table V#s whose buffer was picked by load place (srcpick1): by the access's producers
+        for off, b in self.picked.items():
+            if off in self.table:
+                for w, p in enumerate(self.producers.get(off) or ()):
+                    if p is not None:
+                        self.words[p] = (b, w)
         # scalar load dwords the program computes with: read by an instruction as anything but the V# of an access, the
         # pointer of a scalar load, the descriptors of an image instruction or the source of a copy
         numeric = set()
