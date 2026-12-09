@@ -528,6 +528,11 @@ kept). Swapping the emulator's own SPIR-V through the same path cost nothing (it
 cached the chunked form gained 1.45 ms per frame. So a new module gets its full pipeline compiled and cached (one run
 that compiles it in place) before any timing.
 
+The driver's compile time follows the code the module hands it. With the formatted by-address load helper inlined at
+every call site, the full compile of these two modules took 531 and 688 s; with the helper left a function
+(spvnoinline.py keeps it out of spirv-opt's inliner) it took 200 and 258 s, and the frame was the same or 0.45 ms
+better. So the by-address helpers stay functions.
+
 ## Order
 
 1. The cloth solver's 64-thread variant (one wave, no barriers): translator core, lane-local and wave-coupled
